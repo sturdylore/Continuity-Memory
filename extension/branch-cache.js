@@ -1,58 +1,8 @@
 import { alignWorldToChat, fingerprintMessage } from './message-digest.js?v=0.15.0-testing.30';
 import { digestStabilityRepairFrom } from './digest-policy.js';
 import { replayStoredDigests, rewindForReplay } from './memory-model.js?historical-recall=1&stored-replay=1&profile-owner=2&auto-capacity=1';
-import { rekeyReplayJournal } from './replay-journal.js';
-import { rekeyDigestAnchors } from './temporal-anchors.js';
+import { chatFileOf, moveWorldToChatKey } from './chat-key.js';
 import { refreshChronicleStory } from './chronicle.js?auto-capacity=1';
-
-function remapWorldChatKey(world, from, to) {
-    const remapped = structuredClone(world);
-    if (!from || from === to) return remapped;
-    if (remapped.sources?.[to]) throw new Error('The branch memory already contains a different source under this chat identifier.');
-
-    remapped.sources ||= {};
-    remapped.sources[to] = remapped.sources[from];
-    delete remapped.sources[from];
-    if (remapped.storySoFar?.[from]) {
-        remapped.storySoFar[to] = remapped.storySoFar[from];
-        delete remapped.storySoFar[from];
-    }
-
-    const remapRefs = item => {
-        if (!item || typeof item !== 'object') return;
-        if (item.chatKey === from) item.chatKey = to;
-        for (const source of item.sources || []) {
-            if (source?.chatKey === from) source.chatKey = to;
-        }
-        for (const source of item.observationSources || []) {
-            if (source?.chatKey === from) source.chatKey = to;
-        }
-        for (const entry of item.history || []) remapRefs(entry);
-    };
-    for (const key of ['scene', 'entities', 'facts', 'beliefs', 'states', 'relationships', 'events', 'capsules', 'arcs', 'eras', 'chronicle', 'threads', 'backgrounds', 'corrections']) {
-        if (remapped[key]) remapped[key] = rekeyDigestAnchors(remapped[key], from, to);
-    }
-    remapRefs(remapped.scene);
-    for (const key of ['entities', 'facts', 'beliefs', 'states', 'relationships', 'events', 'capsules', 'arcs', 'eras', 'chronicle', 'extractions', 'threads', 'backgrounds']) {
-        for (const item of remapped[key] || []) remapRefs(item);
-    }
-    for (const { manualEdit } of remapped.corrections || []) {
-        remapRefs(manualEdit?.before);
-        remapRefs(manualEdit?.after);
-    }
-    for (const correction of remapped.corrections || []) for (const operation of correction.operations || []) {
-        if (Object.hasOwn(operation.protectedThrough || {}, from)) {
-            operation.protectedThrough[to] = operation.protectedThrough[from];
-            delete operation.protectedThrough[from];
-        }
-        remapRefs(operation.afterRecord);
-        remapRefs(operation.supportingHistoryBefore);
-        if (operation.category === 'capsules' && operation.beforeSelector?.startsWith(`${from}|`)) {
-            operation.beforeSelector = `${to}${operation.beforeSelector.slice(from.length)}`;
-        }
-    }
-    return remapped;
-}
 
 function sourceFingerprints(world, sourceChatKey) {
     return new Map((world?.sources?.[sourceChatKey]?.processedMessages || [])
@@ -101,10 +51,19 @@ function branchRepairFrom(world, messages, sourceChatKey) {
 export function forkWorldToBranch(world, currentMessages, targetChatKey, sourceChatKey = '') {
     if (!world || !targetChatKey) return { ok: false, code: 'invalid-branch', message: 'The branch has no usable memory source.' };
     const sourceKeys = Object.keys(world.sources || {}).filter(key => world.sources?.[key]);
-    const sourceKey = sourceChatKey || (sourceKeys.length === 1 ? sourceKeys[0] : '');
-    if (!sourceKey || !world.sources?.[sourceKey] || sourceKey === targetChatKey) {
-        return { ok: false, code: 'invalid-branch-source', message: 'The parent memory source could not be identified unambiguously.' };
+    const invalid = { ok: false, code: 'invalid-branch-source', message: 'The parent memory source could not be identified unambiguously.' };
+    if (sourceChatKey && !world.sources?.[sourceChatKey]) {
+        // The parent's character can have had another place in the list when this
+        // copy of its memory was made. A copy that was handed down from an earlier
+        // parent has to prove itself by its Digests. Under the branch's own name it
+        // is only a parent's if the branch has the name of its parent now.
+        const [only, ...more] = sourceKeys, file = chatFileOf(only);
+        if (!file || more.length || file === chatFileOf(targetChatKey) && sourceChatKey !== targetChatKey) return invalid;
+        const result = reuseWorldPrefix(world, currentMessages, targetChatKey, only);
+        return result.retained || file === chatFileOf(sourceChatKey) ? result : invalid;
     }
+    const sourceKey = sourceChatKey || (sourceKeys.length === 1 ? sourceKeys[0] : '');
+    if (!sourceKey || !world.sources?.[sourceKey] || sourceKey === targetChatKey) return invalid;
 
     return reuseWorldPrefix(world, currentMessages, targetChatKey, sourceKey);
 }
@@ -170,7 +129,13 @@ function reuseWorldPrefix(world, currentMessages, targetChatKey, sourceKey) {
         retained = retained.filter(item => Number(item.to) < repairFrom);
     }
 
-    const previousWorld = remapWorldChatKey(world, sourceKey, targetChatKey);
+    // If every stored Digest is fingerprint-verified and the branch only adds
+    // undigested messages, the moved parent is already the exact prefix.
+    // Avoid rebuilding the entire world just to change its chat identifier.
+    const completePrefix = !Number.isFinite(repairFrom)
+        && retained.length === (world.extractions || []).filter(item => item?.chatKey === sourceKey).length;
+    const { replayJournal, ...memory } = world;
+    const previousWorld = moveWorldToChatKey(completePrefix ? world : memory, sourceKey, targetChatKey);
     // Parent-only future messages are not this branch's corrected past. Limit
     // temporal locks to its fingerprint-verified shared prefix.
     let sharedThrough = -1;
@@ -183,12 +148,6 @@ function reuseWorldPrefix(world, currentMessages, targetChatKey, sourceKey) {
             operation.protectedThrough[targetChatKey] = Math.min(operation.protectedThrough[targetChatKey], sharedThrough);
         }
     }
-    // If every stored Digest is fingerprint-verified and the branch only adds
-    // undigested messages, the remapped parent is already the exact prefix.
-    // Avoid rebuilding the entire world just to change its chat identifier.
-    const completePrefix = !Number.isFinite(repairFrom)
-        && retained.length === (world.extractions || []).filter(item => item?.chatKey === sourceKey).length;
-    const renameAnchors = value => rekeyDigestAnchors(value, sourceKey, targetChatKey);
     const branchedWorld = completePrefix ? previousWorld : structuredClone(previousWorld);
     if (!completePrefix) {
         const digests = retained.map(item => ({ ...item, allowStateUpdates: true, messageFingerprints: extractionFingerprints(item, stored)
@@ -196,18 +155,11 @@ function reuseWorldPrefix(world, currentMessages, targetChatKey, sourceKey) {
         // The undo history belongs to the parent's chat identifier, so step
         // back there first and give the result this branch's identifier.
         const earlier = rewindForReplay(world, sourceKey, digests);
-        const rekeyed = memory => {
-            const next = remapWorldChatKey(memory, sourceKey, targetChatKey);
-            return { ...next, replayJournal: rekeyReplayJournal(next, sourceKey, targetChatKey, renameAnchors) };
-        };
         replayStoredDigests(branchedWorld, targetChatKey, digests, {
             currentWorld: previousWorld,
-            earlier: earlier && rekeyed(earlier),
+            earlier: earlier && moveWorldToChatKey(earlier, sourceKey, targetChatKey),
             rekeyed: sourceKey !== targetChatKey,
         });
-    }
-    if (completePrefix && branchedWorld.replayJournal) {
-        branchedWorld.replayJournal = rekeyReplayJournal(branchedWorld, sourceKey, targetChatKey, renameAnchors);
     }
     refreshChronicleStory(branchedWorld, targetChatKey);
 

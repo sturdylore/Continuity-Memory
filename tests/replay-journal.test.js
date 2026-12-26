@@ -298,7 +298,7 @@ test('rolling back a continuation returns inherited records to their inherited v
     }
 });
 
-test('a renamed chat starts a new history and never uses the old one', async () => {
+test('a renamed chat keeps its history, and stepping back gives what a full replay gives', async () => {
     const chat = await story(6);
     const renamed = 'character:1:chat:renamed';
     const { ok, world } = alignWorldToChat(chat.world, messages.slice(0, 60), renamed);
@@ -307,9 +307,10 @@ test('a renamed chat starts a new history and never uses the old one', async () 
     delete plain.replayJournal;
     await chat.save(world);
     const next = structuredClone(chat.world);
-    assert.equal(replayStoredDigests(next, renamed, kept(next, 4, renamed)).rewound, false);
+    assert.equal(replayStoredDigests(next, renamed, kept(next, 4, renamed)).rewound, true);
     replayStoredDigests(plain, renamed, kept(plain, 4, renamed));
     assert.deepEqual(next.facts.map(item => item.value), plain.facts.map(item => item.value));
+    assert.equal(JSON.stringify(next).includes(chatKey), false);
     await chat.save(next);
     assert.equal(replayStoredDigests(structuredClone(chat.world), renamed, kept(chat.world, 3, renamed)).rewound, true);
 });

@@ -46,6 +46,9 @@ import { bindModelSelector, populateModelSelector, syncModelSelector } from './m
 import { createCredentialMemory, directCredentialContext, embeddingCredentialContext } from './credential-memory.js?connection-memory=1&voyage=1';
 import { embedPortableMemoryInChatExport, getPortableSnapshotFromChatExport, parseChatExport, removePortableMemoryFromChatExport } from './chat-export-portability.js?attachment-history=1';
 import { withMatchingReplayJournal } from './replay-journal.js';
+import { branchSource, movedMemory, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
+import { hasFormerChatKeys, moveWorldToChatKey } from './chat-key.js';
+import { createChatLookup } from './chat-lookup.js';
 import { forkWorldToBranch, recoverTruncatedChatPrefix } from './branch-cache.js?v=0.15.0-testing.30&historical-recall=1&tail-recovery=1&profile-owner=2&auto-capacity=1';
 import { inheritBranchEmbeddings } from './branch-embeddings.js?embedding-resume=1&voyage=1';
 import { clampReviewFontSize, DEFAULT_REVIEW_FONT_SIZE, extractionReviewRecoveryAction, pinchedReviewFontSize, REVIEW_FONT_STEP, touchDistance } from './review-display.js?v=0.15.0-testing.30';
@@ -891,7 +894,7 @@ async function checkLoadedChatWorld(chatKey, current) {
         ? latest : null;
 }
 
-async function refreshCurrentChatWorlds(chatKey, epoch = runtime.generation) {
+async function refreshCurrentChatWorlds(chatKey, epoch = runtime.generation, corrected = false) {
     const current = () => getSettings().enabled && getChatKey() === chatKey && runtime.generation === epoch;
     if (!current()) return null;
     const response = await api.listWorlds();
@@ -954,6 +957,8 @@ async function refreshCurrentChatWorlds(chatKey, epoch = runtime.generation) {
     }
     let world = selected ? await loadBoundWorldOnce(selected) : null;
     if (!current()) return null;
+    // The binding led to a different chat's memory. Look for this chat's own.
+    if (!world && !corrected && getBoundWorldId() !== selected) return await refreshCurrentChatWorlds(chatKey, epoch, true);
     world = await recoverSuperiorSyncedWorld(world);
     if (!current()) return null;
     world = await reconcileBoundWorldSource(world);
@@ -1176,7 +1181,28 @@ async function recoverTruncatedPortableMemory(world, isCurrent) {
     return recovered;
 }
 
-export async function ensureCurrentChatMemory(createIfMissing = false, recoverStaleBinding = false) {
+// A chat whose character moved in the list, or that was renamed, still has its
+// memory, only not under its present identifier. Without looking for it, the
+// chat would get a copy of it, its parent's memory, or none at all.
+async function attachMovedMemory(current) {
+    const context = getContext(), settings = getSettings(), chatKey = getChatKey();
+    let world = null;
+    try { world = await movedMemory({ context, chatKey, settings, api, lookup: createChatLookup(context) }); }
+    catch (error) { console.warn('[Continuity] Could not look for this chat’s memory under a former identifier.', error); }
+    if (!world || !current()) return null;
+    const [former] = Object.keys(world.sources);
+    const saved = former === chatKey && !hasFormerChatKeys(world, chatKey) ? world
+        : (await api.saveWorld(moveWorldToChatKey(world, former, chatKey))).world;
+    if (!current()) return null;
+    restoreBinding(settings.chatWorlds, chatKey, saved.id);
+    saveSettings();
+    updateRuntime({ world: saved, lastError: '' });
+    if (settings.embedMemoryInChat) await embedWorldInChat(saved);
+    else await clearPortableSnapshot();
+    return saved;
+}
+
+export async function ensureCurrentChatMemory(createIfMissing = false, recoverStaleBinding = false, corrected = false) {
     if (!getSettings().enabled) return null;
     if (attachmentSwitchBusy) return null;
     syncAttachmentSelection();
@@ -1188,9 +1214,15 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
     if (boundWorldId && !recoverStaleBinding) {
         // A saved binding does not mean its world has finished loading. Wait
         // for the shared load instead of treating every chat message as new.
-        if (runtime.world?.id === boundWorldId) return runtime.world;
+        // One that only has another chat's identifier must not be built on.
+        const own = async world => !Object.keys(world.sources || {}).length || world.sources[chatKey] ? world : await reconcileBoundWorldSource(world);
+        if (runtime.world?.id === boundWorldId) return await own(runtime.world);
         try {
-            return await loadBoundWorldOnce(boundWorldId);
+            const world = await loadBoundWorldOnce(boundWorldId);
+            if (world) return await own(world);
+            if (corrected || getChatKey() !== chatKey || getBoundWorldId() === boundWorldId) return null;
+            // The binding led to a different chat's memory. Look for this chat's own.
+            return await ensureCurrentChatMemory(createIfMissing, false, true);
         } catch (error) {
             if (![404, 503].includes(Number(error.status))) throw error;
             const switched = attachmentSelection(readAttachmentHistory(getContext()), boundWorldId) === boundWorldId;
@@ -1221,6 +1253,8 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
                 if (current()) toast('warning', `Structured memory was copied, but parent embeddings could not be reused: ${error.message}`);
             }
         };
+        const moved = await attachMovedMemory(current);
+        if (moved || !current()) return moved;
         const portable = getPortableSnapshot();
         if (portable && !(getSettings().deletedWorldIds || []).includes(portable.world.id)) {
             let alignment;
@@ -1334,7 +1368,10 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
             if (!current()) return null;
             bindCurrentChat(imported.world.id);
             updateRuntime({ world: imported.world });
-            if (getSettings().embedMemoryInChat) await embedWorldInChat(imported.world);
+            // An imported memory starts again at revision 0. With the revision it had
+            // before, the copy in the chat file would seem to be ahead of it for long
+            // and not be updated, and new branches would start from an old state.
+            if (getSettings().embedMemoryInChat) await embedWorldInChat(imported.world, { force: true });
             else await clearPortableSnapshot();
             toast('success', alignment.code === 'branch-prefix-reused'
                 ? alignment.message
@@ -1342,17 +1379,17 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
             return imported.world;
         }
         if (portable) await clearPortableSnapshot();
-        const parentWorldId = parentChatKey ? getSettings().chatWorlds?.[parentChatKey] : '';
-        if (parentWorldId && !(getSettings().deletedWorldIds || []).includes(parentWorldId)) {
+        const parentWorld = parentChatKey && await branchSource(parentChatKey, { context, chatKey, settings: getSettings(), api })
+            .catch(error => { console.warn('[Continuity] Could not look for the parent branch’s memory.', error); return null; });
+        if (!current()) return null;
+        if (parentWorld) {
             try {
-                const parentWorld = (await api.getWorld(parentWorldId)).world;
-                if (!current()) return null;
                 const alignment = verifyMemoryAlignment(parentWorld, {
                     allowBranchReuse: true,
-                    sourceChatKey: parentChatKey,
+                    sourceChatKey: parentWorld.sources?.[parentChatKey] ? parentChatKey : Object.keys(parentWorld.sources || {})[0],
                 });
                 const imported = await api.importWorld({ ...alignment.world, id: '' });
-                await reuseBranchEmbeddings(alignment, parentWorldId, imported.world);
+                await reuseBranchEmbeddings(alignment, parentWorld.id, imported.world);
                 if (!current()) return null;
                 bindCurrentChat(imported.world.id);
                 updateRuntime({ world: imported.world });
@@ -2166,7 +2203,7 @@ async function importWorld(file) {
     if (!window.confirm(`${alignment.message}\n\nImport and attach this memory to the open chat?`)) return null;
     const previousWorldId = getBoundWorldId();
     const previousAttached = previousWorldId && runtime.world?.id === previousWorldId && Boolean(runtime.world?.continuation);
-    const previousSharedElsewhere = worldIsSharedElsewhere(previousWorldId);
+    const previousSharedElsewhere = await worldIsSharedElsewhere(previousWorldId);
     const response = await api.importWorld(alignment.world);
     if (response?.existing) {
         // A memory that keeps its ID is never duplicated. Attach the stored
@@ -2269,9 +2306,13 @@ async function cleanChatExport(file) {
     return result.removed;
 }
 
-function worldIsSharedElsewhere(worldId, chatKey = getChatKey()) {
-    return Boolean(worldId && chatKey && Object.entries(getSettings().chatWorlds || {})
-        .some(([boundChatKey, boundWorldId]) => boundChatKey !== chatKey && boundWorldId === worldId));
+// A second binding only counts while its chat exists. After a character moved in
+// the list or a chat was renamed, the one it had before is merely left over.
+async function worldIsSharedElsewhere(worldId, chatKey = getChatKey()) {
+    const context = getContext(), settings = getSettings(), links = settings.chatWorlds || {};
+    if (!worldId || !chatKey || !Object.keys(links).some(key => key !== chatKey && links[key] === worldId)) return false;
+    const world = runtime.world?.id === worldId ? runtime.world : await storedWorld(api, worldId).catch(() => null);
+    return !world || await usedElsewhere(world, { context, chatKey, settings, lookup: createChatLookup(context) });
 }
 
 function forgetAttachmentSelection(worldId) {
@@ -2390,7 +2431,7 @@ async function detachToEmptyMemory({ confirm = true } = {}) {
     if (!world || !chatKey) throw new Error('Open a chat with attached memory first.');
     if (runtime.processing || runtime.storyProcessing) throw new Error('Stop memory and Story processing before detaching memory.');
     const attachment = world.continuation;
-    const sharedElsewhere = worldIsSharedElsewhere(world.id, chatKey);
+    const sharedElsewhere = await worldIsSharedElsewhere(world.id, chatKey);
     if (!attachment && !sharedElsewhere) throw new Error('This chat is not using attached or shared memory.');
     const sourceName = attachment?.originName || attachment?.originWorldId || world.name;
     if (confirm && !window.confirm(`Detach “${sourceName}” from this chat? The attached stored memory and its source will not be changed or deleted. This chat will receive new, verified-empty memory.`)) return { cancelled: true };
@@ -2415,7 +2456,7 @@ async function deleteScope() {
     const world = runtime.world;
     if (!world) throw new Error('Open a chat and prepare its memory first.');
     if (runtime.processing || runtime.storyProcessing) throw new Error('Stop memory and Story processing before deleting memory.');
-    if (world.continuation || worldIsSharedElsewhere(world.id)) {
+    if (world.continuation || await worldIsSharedElsewhere(world.id)) {
         const result = await detachToEmptyMemory();
         if (!result.cancelled) toast('success', 'Attached memory retained and detached. This chat now has verified-empty memory.');
         return result;
@@ -2677,7 +2718,7 @@ async function restartBuild() {
     if (restorePendingExtractionReview()) return { cancelled: true, reviewPending: true };
     await ensureCurrentChatMemory(true);
     const messageCount = getContext().chat?.length || 0;
-    const attached = Boolean(runtime.world?.continuation || worldIsSharedElsewhere(runtime.world?.id));
+    const attached = Boolean(runtime.world?.continuation || await worldIsSharedElsewhere(runtime.world?.id));
     const attachmentNotice = runtime.world?.continuation
         ? `\n\nATTACHED MEMORY: “${runtime.world.continuation.originName || runtime.world.continuation.originWorldId}” will be detached and retained unchanged. Only this chat’s messages will be rebuilt into a new owned memory.`
         : attached
@@ -2834,6 +2875,7 @@ export function initUI({ scheduleMemoryMaintenance = null } = {}) {
         button: document.getElementById('continuity_review_storage'),
         status: document.getElementById('continuity_storage_review_status'),
         getSettings, saveSettings, refreshWorlds,
+        presentBindings: () => presentBindings({ settings: getSettings(), api, lookup: createChatLookup(getContext()) }),
         review: (plan, tools) => openStorageCleanupDialog(plan, tools),
     });
     document.getElementById('continuity_storage_upkeep')?.addEventListener('toggle', async event => {

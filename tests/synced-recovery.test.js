@@ -10,6 +10,8 @@ import { freshResetResiduals, mergeExtraction, promoteStoredTailSnapshot } from 
 import { normalizeRelationshipDescriptions } from '../extension/reconciliation-policy.js';
 import { recoverTruncatedChatPrefix } from '../extension/branch-cache.js';
 import { ATTACHMENT_HISTORY_KEY, attachmentSelection, readAttachmentHistory, verifyAttachmentRestore } from '../extension/attachment-history.js';
+import { branchSource } from '../extension/chat-bindings.js';
+import { hasFormerChatKeys, moveWorldToChatKey } from '../extension/chat-key.js';
 
 const ui = readFileSync(new URL('../extension/ui.js', import.meta.url), 'utf8');
 const engine = readFileSync(new URL('../extension/engine.js', import.meta.url), 'utf8');
@@ -39,6 +41,8 @@ function harness() {
         stopEmbeddingIndexing() {}, invalidateRuntimeWork: () => { scope.runtime.generation++; },
         getChatKey: () => scope.activeChat, getBoundWorldId: () => settings.chatWorlds[scope.activeChat] || '',
         isWorldBoundToOtherConversation, rankSuperiorSyncedWorlds, resolveMissingWorldBinding, alignWorldToChat, collectFingerprintMessages, freshResetResiduals, recoverTruncatedChatPrefix,
+        // How bindings are checked against chats is covered in chat-bindings.test.js.
+        hasFormerChatKeys, moveWorldToChatKey, attachMovedMemory: async () => null, branchSource, confirmBinding: async world => world,
         bindCurrentChat: id => { settings.chatWorlds[scope.activeChat] = id; },
         updateRuntime: patch => Object.assign(scope.runtime, patch), renderRuntime() {},
         embedWorldInChat: async world => { calls.embed.push(structuredClone(world)); }, clearPortableSnapshot: async () => {},

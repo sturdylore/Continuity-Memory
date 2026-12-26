@@ -36,6 +36,9 @@ import { expandRetrievalTerms } from './semantic-retrieval.js?v=0.15.0-testing.3
 import { getGenerationTiming, timeGenerationStep } from './generation-timing.js';
 import { notifyHealthProblem } from './health-status.js?storage-recovery=2&clear-problems=2&historical-recall=1&catchup-gate=3&chronicle-defer=3&digest-narrative=1&request-idle=1&quiet-toasts=1';
 import { mountPinnedBuilds } from './pinned-builds.js?build-lock=5';
+import { holdsNothingElse, leftByDeletedChat, renamedBinding, storedWorld } from './chat-bindings.js';
+import { chatFileOf, moveWorldToChatKey } from './chat-key.js';
+import { createChatLookup, unknownPlace } from './chat-lookup.js';
 
 const PROMPT_KEY = 'continuity_memory_context';
 let pinnedBuilds;
@@ -911,67 +914,100 @@ async function onChatChanged() {
     if (automaticWorkChatKey === getChatKey()) scheduleMutationSync();
 }
 
+// SillyTavern reports every chat of a deleted character on its own and waits for
+// each answer. Looked at together, they need the other characters' chats once.
+const DELETED_CHATS_WAIT_MS = 500;
+const DELETED_CHATS_RETRIES = 4;
+const deletedChats = new Map();
+let deletedChatsTimer = null;
+
 async function onChatDeleted(chatId, ownerKind) {
-    const settings = getSettings();
-    const result = resolveDeletedChatBinding(settings.chatWorlds, chatId, ownerKind);
-    if (result.ambiguous) {
-        throw new Error(`Could not identify which deleted ${ownerKind} chat owned its Continuity memory; no memory was deleted.`);
-    }
-    if (!result.binding) return;
-    const { chatKey, worldId, sharedElsewhere } = result.binding;
-    if (runtime.world?.id === worldId && (runtime.processing || runtime.queue.length)) {
-        invalidateRuntimeWork('Chat was deleted; discarded its active and queued memory work.');
-    }
-    if (runtime.world?.id === worldId) invalidateStoryWork('Chat was deleted; discarded its active Story work.');
-    let attached = runtime.world?.id === worldId && Boolean(runtime.world?.continuation);
-    if (!attached && !sharedElsewhere) {
-        try { attached = Boolean((await api.getWorld(worldId)).world?.continuation); }
-        catch (error) { if (error.status !== 404) throw error; }
-    }
-    if (!sharedElsewhere && !attached) {
-        try { await purgeEmbeddingIndex(worldId); }
-        catch (error) { console.warn('[Continuity] Could not remove the deleted chat’s derived embedding index.', error); }
+    const { binding, ambiguous } = resolveDeletedChatBinding(getSettings().chatWorlds, chatId, ownerKind);
+    if (!binding && !ambiguous) return;
+    // While a character is selected, only its own chats can be deleted.
+    const { characters, characterId } = getContext(), owner = ownerKind === 'character' && characters?.[characterId]?.name || '';
+    forgetSoon({ file: String(chatId), ownerKind, owner, attempt: 0 });
+}
+
+function forgetSoon(chat) {
+    deletedChats.set(JSON.stringify([chat.ownerKind, chat.owner, chat.file]), chat);
+    clearTimeout(deletedChatsTimer);
+    deletedChatsTimer = setTimeout(forgetDeletedChats, DELETED_CHATS_WAIT_MS * 4 ** chat.attempt);
+}
+
+async function forgetDeletedChats() {
+    const context = getContext(), settings = getSettings(), links = settings.chatWorlds, lookup = createChatLookup(context);
+    const deleted = [...deletedChats.values()];
+    deletedChats.clear();
+    for (const chat of deleted) {
         try {
-            await api.deleteWorld(worldId);
+            const left = await leftByDeletedChat(chat.file, chat.ownerKind, chat.owner, { context, settings, api, lookup });
+            for (const key of left.keys) delete links[key];
+            for (const id of left.aside) links[unknownPlace(links, chat.file)] = id;
+            saveSettings();
+            for (const { id, continuation } of left.worlds) {
+                if (runtime.world?.id === id) {
+                    if (runtime.processing || runtime.queue.length) invalidateRuntimeWork('Chat was deleted; discarded its active and queued memory work.');
+                    invalidateStoryWork('Chat was deleted; discarded its active Story work.');
+                }
+                if (!continuation) await deleteUnusedWorld(id);
+            }
         } catch (error) {
-            if (error.status !== 404) throw error;
+            // The binding would pass this memory on to the next chat with that name.
+            if (chat.attempt < DELETED_CHATS_RETRIES) forgetSoon({ ...chat, attempt: chat.attempt + 1 });
+            else updateRuntime({ lastError: `The memory of the deleted chat “${chat.file}” was kept. ${error.message}` });
         }
-        settings.deletedWorldIds = [...new Set([...(settings.deletedWorldIds || []), worldId])].slice(-1000);
     }
-    delete settings.chatWorlds[chatKey];
-    saveSettings();
+}
+
+// Not remembered as deleted by the user: a checkpoint or a restored backup of
+// the chat may still bring its own copy along.
+async function deleteUnusedWorld(id) {
+    // A chat opened in the meantime can have taken the memory over.
+    const inUse = () => Object.values(getSettings().chatWorlds).includes(id);
+    if (inUse()) return;
+    try { await purgeEmbeddingIndex(id); }
+    catch (error) { console.warn('[Continuity] Could not remove the unused memory’s derived embedding index.', error); }
+    if (inUse()) return;
+    try { await api.deleteWorld(id); }
+    catch (error) { if (error.status !== 404) throw error; }
 }
 
 async function onChatRenamed(eventData) {
-    const settings = getSettings();
-    const result = resolveRenamedChatBinding(settings.chatWorlds, eventData);
-    if (result.ambiguous) throw new Error('Could not identify which renamed chat owned its Continuity memory; the existing memory was left untouched.');
-    if (!result.binding) return;
-    const { oldChatKey, newChatKey, worldId } = result.binding;
-    const provisionalWorldId = settings.chatWorlds[newChatKey];
-    delete settings.chatWorlds[oldChatKey];
-    settings.chatWorlds[newChatKey] = worldId;
-    saveSettings();
-    if (provisionalWorldId && provisionalWorldId !== worldId) {
-        let provisionalAttached = runtime.world?.id === provisionalWorldId && Boolean(runtime.world?.continuation);
-        try {
-            if (!provisionalAttached) provisionalAttached = Boolean((await api.getWorld(provisionalWorldId)).world?.continuation);
-        } catch (error) {
-            if (error.status !== 404) throw error;
-        }
-        if (!provisionalAttached) {
-            try { await purgeEmbeddingIndex(provisionalWorldId); }
-            catch (error) { console.warn('[Continuity] Could not remove the provisional chat’s derived embedding index.', error); }
-            try {
-                await api.deleteWorld(provisionalWorldId);
-            } catch (error) {
-                if (error.status !== 404) throw error;
-            }
-            settings.deletedWorldIds = [...new Set([...(settings.deletedWorldIds || []), provisionalWorldId])].slice(-1000);
-            saveSettings();
+    const settings = getSettings(), links = settings.chatWorlds, context = getContext();
+    const lookup = createChatLookup(context);
+    let renamed;
+    if (eventData?.avatarId || eventData?.groupId) {
+        renamed = await renamedBinding(eventData, { context, chatKey: getChatKey(), settings, api, lookup });
+    } else {
+        // Without the character, only a single chat with that name will do.
+        const { binding, ambiguous } = resolveRenamedChatBinding(links, eventData);
+        if (ambiguous) throw new Error('Could not identify which renamed chat owned its Continuity memory; the existing memory was left untouched.');
+        if (binding && await lookup.exists(binding.oldChatKey) !== true) {
+            renamed = { key: binding.newChatKey, id: binding.worldId, keys: [binding.oldChatKey] };
         }
     }
-    if (getChatKey() === newChatKey) await onChatChanged();
+    if (!renamed) return;
+    const { key, id, keys, world, from } = renamed, replaced = links[key];
+    for (const former of keys) delete links[former];
+    links[key] = id;
+    saveSettings();
+    if (world && from && from !== key) {
+        // Later only an unchanged chat could prove that this is its memory.
+        try { await api.saveWorld(moveWorldToChatKey(world, from, key)); }
+        catch (error) { console.warn('[Continuity] The renamed chat’s memory still has its former identifier.', error); }
+    }
+    if (getChatKey() === key && replaced !== id) await onChatChanged();
+    if (!replaced || replaced === id || Object.values(links).includes(replaced)) return;
+    // Opening the chat under its new name can have made a copy already. One that
+    // holds anything else is kept.
+    const copy = await storedWorld(api, replaced), kept = await storedWorld(api, id);
+    if (!copy) return;
+    if (kept && holdsNothingElse(copy, kept)) await deleteUnusedWorld(replaced);
+    else {
+        links[unknownPlace(links, chatFileOf(key))] = replaced;
+        saveSettings();
+    }
 }
 
 async function init() {

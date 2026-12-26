@@ -1,0 +1,445 @@
+import { readAttachmentHistory } from './attachment-history.js';
+import { chatFileOf, hasFormerChatKeys } from './chat-key.js';
+import { atUnknownPlace, claim, contradicts, fittingDigests, hasHistory, isNamedAfter, isNamedAfterAny, openChat, PROOF, sharedHistory, sharesHistory, unknownPlace } from './chat-lookup.js';
+
+// A chat is bound to its memory under `character:<place>:chat:<file>`. Places
+// pass from one character to another while old bindings stay behind, so a
+// binding alone never shows whose memory it leads to. These functions decide by
+// content. Where they cannot decide, nothing is deleted, overwritten or moved.
+//
+// Most of them take the same situation: { context, chatKey, settings, api, lookup }.
+
+const linked = (links, id) => Object.keys(links).filter(key => links[key] === id);
+const parentKeyOf = ({ context, chatKey }) => {
+    const parent = String(context.chatMetadata?.main_chat || '').trim();
+    return parent && `${chatKey.slice(0, chatKey.indexOf(':chat:'))}:chat:${parent}`;
+};
+const any = async (items, test) => {
+    for (const item of items) if (await test(item)) return true;
+    return false;
+};
+// A memory that a chat is bound to was imported again after it was deleted.
+const isDeleted = ({ chatWorlds, deletedWorldIds }, id) => Boolean(deletedWorldIds?.includes(id)) && !linked(chatWorlds, id).length;
+
+/** A stored memory, or null if there is none. Other failures are passed on. */
+export async function storedWorld(api, id) {
+    try { return (await api.getWorld(id)).world || null; }
+    catch (error) {
+        if (Number(error.status) === 404) return null;
+        throw error;
+    }
+}
+
+// Memories bound to a chat with this name at another place. Their titles name a
+// character, so those of other characters do not have to be read. Only if this
+// one was renamed, and another one still has its former name, its own memory is
+// among the `others`.
+const boundToSameName = (links, chatKey) => new Set(Object.keys(links).filter(key => key !== chatKey
+    && key.startsWith('character:') && chatFileOf(key) === chatFileOf(chatKey)).map(key => links[key]));
+async function memoriesOfSameName(chatKey, { context, settings, api }, { enough = -1, others = false } = {}) {
+    const ids = boundToSameName(settings.chatWorlds, chatKey);
+    if (!ids.size) return [];
+    return ((await api.listWorlds()).worlds || []).filter(world => ids.has(world.id) && !world.corrupt
+        && !isDeleted(settings, world.id) && !(Number(world.counts?.retryableDigest) <= enough)
+        && (isNamedAfter(world, context.name2) || !isNamedAfterAny(world, context)) !== others).map(world => world.id);
+}
+
+// Another chat with one of these names that can claim the memory more than
+// `most`, and that has no memory of its own that fits as well. The character it
+// is named after comes first; the others count too, since names can mislead.
+async function otherOwner(world, files, most, { context, chatKey, settings, api, lookup }) {
+    const links = settings.chatWorlds, checked = new Set([chatKey]);
+    let owner = '';
+    for (const among of [character => isNamedAfter(world, character.name), () => true]) {
+        for (const file of new Set(files.filter(Boolean))) for (const key of (await lookup.named(file, among)).keys) {
+            if (checked.has(key)) continue;
+            checked.add(key);
+            const chat = await lookup.chat(key), theirs = chat ? claim(world, chat) : -1;
+            if (theirs <= most) continue;
+            const its = links[key] && links[key] !== world.id ? await storedWorld(api, links[key]).catch(() => null) : null;
+            if (!its || claim(its, chat) < theirs) [owner, most] = [key, theirs];
+        }
+        if (owner && most > 0) break;
+    }
+    return owner;
+}
+
+/**
+ * Whether the memory bound to the open chat may be used for it. Everything that
+ * follows loading writes: the copy in the chat file is replaced, and a repair
+ * drops whatever does not match the chat. For another chat's memory that would
+ * destroy both.
+ *
+ * Returns null when the binding is fine. Otherwise `bind` is the memory to use
+ * instead (none if empty) and `owner` the chat this one belongs to, if it was
+ * found.
+ */
+export async function misplacedBinding(world, situation) {
+    const { context, chatKey, settings, api } = situation, links = settings.chatWorlds;
+    // The user can choose another chat's memory; the chat file then says so.
+    if (!chatKey.startsWith('character:') || readAttachmentHistory(context)?.activeId === world.id) return null;
+    const chat = openChat(context), { messages, memory } = chat, named = memory?.id === world.id, own = isNamedAfter(world, chat.name);
+    // A chat without messages can also be one that is still loading.
+    if (!messages.length && (named || own || !isNamedAfterAny(world, context))) return null;
+    // It can be the right chat's, but not the memory it had last: older versions
+    // left copies behind when a character moved, and a new branch can have the
+    // name of a deleted one. The chat file names the right one, if it names any.
+    const portable = !named && memory && !isDeleted(settings, memory.id) && sharesHistory(memory, messages) ? memory.id : '';
+    const several = !named && (portable || [...boundToSameName(links, chatKey)].some(id => id !== world.id));
+    const parent = named ? '' : parentKeyOf(situation);
+    if ((named || own && !several && !parent) && sharesHistory(world, messages)) return null;
+
+    const here = claim(world, chat), history = hasHistory(world), { complete } = sharedHistory(world, messages);
+    if (complete && !several) return null;
+    // If all of it fits, only one with more Digests can be more recent.
+    const others = portable ? [portable] : (await memoriesOfSameName(chatKey, situation, { enough: complete ? world.extractions?.length : -1 })).filter(id => id !== world.id);
+    // An empty memory has nothing to lose, but it can hide the right one, or be
+    // filled here and then be taken for another character's.
+    const stray = !history && !own && isNamedAfterAny(world, context);
+    if (!others.length && (here > 0 ? complete || !parent : !history && !stray)) return null;
+
+    const owner = here > 0 && (own || complete || !others.length) ? ''
+        : await otherOwner(world, [chatFileOf(chatKey), ...here > 0 ? [] : Object.keys(world.sources || {}).map(chatFileOf)], here, situation);
+    let bind = '', matched = Math.max(here, 0), candidate = null, failure = null;
+    for (const id of others) {
+        candidate = await storedWorld(api, id).catch(error => { failure ??= error; return null; });
+        const match = sharedHistory(candidate, messages);
+        // An older copy must not bring back what was erased in the chat's own
+        // memory. An empty one can also be left over from a deleted character.
+        const erased = !history && !stray && !portable && Number(world.revision) > 0 && (own || candidate?.name === world.name)
+            && String(candidate?.updatedAt || '') < String(world.updatedAt || '');
+        if (match.related && (portable || match.matched > matched && (owner || match.complete || here <= 0) && await isOwn(candidate, situation)) && !erased
+            && !await usedElsewhere(candidate, situation)) [bind, matched] = [id, match.matched];
+    }
+    // Without a binding, the copy in the chat file is attached or copied.
+    if (bind || owner || stray || !history && portable) return { bind, owner };
+    // That copy can be all there is of the memory it names.
+    const missing = portable && !candidate && !failure;
+    if (here > 0) {
+        const lost = missing && sharedHistory(memory, messages).matched > here;
+        return lost || await isLeftover(world, situation) ? { bind, owner } : null;
+    }
+    if (!history) return null;
+    if (failure) throw failure;
+    if (missing) return { bind, owner };
+    // Without its first message a chat no longer matches its own memory, but its
+    // file still names it. Otherwise this can be a new chat with a name that
+    // another one had before.
+    return named && (own || !isNamedAfterAny(world, context)) ? null : { bind, owner };
+}
+
+// A new branch can have the name that another chat had before it was renamed or
+// deleted. A memory left over from that one parts from the branch: it has other
+// messages where the branch still has its parent's. Changing a message instead
+// makes both memories differ from the chat. The copy that the branch's file got
+// from the parent, which can also be empty, shows more. A branch's own memory
+// lacks no more than the last Digest of it.
+async function isLeftover(world, situation) {
+    const { messages, memory } = openChat(situation.context), parent = parentKeyOf(situation);
+    if (!parent) return false;
+    const { complete, rejoins } = sharedHistory(world, messages);
+    if (memory && memory.id !== world.id && (!hasHistory(memory) || sharesHistory(memory, messages))) {
+        return !complete && !rejoins || contradicts(world, memory, messages)
+            || fittingDigests(memory, messages) > (world.extractions?.length || 0) + 1;
+    }
+    return !complete && contradicts(world, await parentMemory(parent, situation), messages);
+}
+
+// Whether a memory that was built under this chat's name is its own. Not knowing
+// counts as no: a branch then only gets a copy of what fits.
+async function isOwn(world, situation) {
+    const { complete, related, rejoins } = sharedHistory(world, openChat(situation.context).messages);
+    return (complete || related && (rejoins || !parentKeyOf(situation))) && !await isLeftover(world, situation);
+}
+
+/**
+ * The identifier that this chat's memory has inside, if the present one can
+ * simply take its place: its character moved in the list, the chat was renamed,
+ * or an older version did not replace it everywhere. Otherwise empty.
+ */
+export async function formerIdentifier(world, situation) {
+    const { context, chatKey } = situation, [source, ...more] = Object.keys(world.sources || {});
+    if (!source || more.length) return '';
+    if (source === chatKey) return hasFormerChatKeys(world, chatKey) ? source : '';
+    if (chatFileOf(source) && chatFileOf(source) === chatFileOf(chatKey)) return source;
+    return sharesHistory(world, openChat(context).messages) && !await usedElsewhere(world, situation) ? source : '';
+}
+
+/** Applies what misplacedBinding found, without losing track of either memory. */
+export function correctBinding(links, chatKey, world, { bind, owner }) {
+    if (bind) links[chatKey] = bind;
+    else delete links[chatKey];
+    if (owner && !links[owner]) links[owner] = world.id;
+    if (!linked(links, world.id).length && hasHistory(world)) links[unknownPlace(links, chatFileOf(chatKey))] = world.id;
+}
+
+/**
+ * The memory of a chat that has no binding under its present identifier,
+ * because its character moved in the list or the chat was renamed. Returns null
+ * for a new branch or a copied chat, whose original still uses the memory.
+ */
+export async function movedMemory(situation) {
+    const { context, chatKey, settings, api } = situation, { messages, memory, name } = openChat(context), parent = parentKeyOf(situation);
+    if (!messages.length) return null;
+    // Only all of it proves that a memory is this chat's, unless it was built
+    // under this name. A branch can have the former name of its parent, though.
+    const underThisName = source => chatFileOf(source) === chatFileOf(chatKey) && parent !== chatKey;
+    let copied = 0;
+    // The chat file names its memory. In a new branch that is its parent's, so
+    // this is checked before anything is read.
+    if (memory?.id && !isDeleted(settings, memory.id) && (sharesHistory(memory, messages) || isNamedAfter(memory, name))
+        && !await usedElsewhere(memory, situation, false)) {
+        const world = await storedWorld(api, memory.id), [source, ...more] = Object.keys(world?.sources || {});
+        if (world && !await usedElsewhere(world, situation)) {
+            // The copy can be ahead of files that are still syncing. An imported
+            // memory starts again at revision 0, but it was saved later.
+            const ahead = Number(memory.revision) > Number(world.revision) && !(memory.updatedAt < world.updatedAt);
+            if (!source || more.length || ahead) return null;
+            // What does not fit would be dropped, and a missing parent can come back.
+            const { related, complete } = sharedHistory(world, messages), sameName = underThisName(source);
+            return complete || related && (sameName || !parent) || sameName && isNamedAfter(world, name) ? world : null;
+        }
+        // If it is not stored here, the copy is all there is of it.
+        if (!world) copied = sharedHistory(memory, messages).matched;
+    }
+    // Without that, bindings under the same name can lead to it.
+    for (const others of [false, true]) {
+        const found = [];
+        for (const id of await memoriesOfSameName(chatKey, situation, { others })) {
+            const world = await storedWorld(api, id), sources = Object.keys(world?.sources || {}), match = sharedHistory(world, messages);
+            if (sources.length === 1 && match.matched >= copied && (match.complete || underThisName(sources[0])) && await isOwn(world, situation)) found.push({ world, ...match });
+        }
+        found.sort((a, b) => b.matched - a.matched || Number(b.complete) - Number(a.complete)
+            || String(b.world.updatedAt || '').localeCompare(String(a.world.updatedAt || '')));
+        for (const { world } of found) if (!await usedElsewhere(world, situation)) return world;
+    }
+    // With copies in chat files, one without a copy has never had a memory.
+    return memory || settings.embedMemoryInChat ? null : await memoryWithoutChat(situation);
+}
+
+// Nothing leads to the memory of a chat that was renamed while the extension
+// was off. It is one of the same character, its chat does not exist any more,
+// and all of it fits.
+async function memoryWithoutChat(situation) {
+    const { context, settings, api, lookup } = situation, { messages, name } = openChat(context), parent = parentKeyOf(situation);
+    if (messages.length < PROOF) return null;
+    let best = null, most = PROOF - 1;
+    for (const { id, name: title, corrupt, counts } of (await api.listWorlds()).worlds || []) {
+        const keys = linked(settings.chatWorlds, id);
+        if (corrupt || !keys.length || !isNamedAfter({ name: title }, name) || Number(counts?.retryableDigest) > messages.length) continue;
+        const present = await any(new Set(keys.filter(key => !atUnknownPlace(key)).map(chatFileOf)), async file => {
+            const chats = await lookup.named(file, character => character.name === name);
+            return !chats.complete || chats.keys.some(key => (settings.chatWorlds[key] || id) === id);
+        });
+        if (present) continue;
+        const world = await storedWorld(api, id), { matched, complete } = sharedHistory(world, messages);
+        if (complete && matched > most && Object.keys(world.sources).length === 1 && !await usedElsewhere(world, situation)) [best, most] = [world, matched];
+    }
+    // A new branch rather starts from its parent's memory.
+    return best && parent && sharedHistory(await parentMemory(parent, situation), messages).matched > most ? null : best;
+}
+
+/** The memory of the chat this one was branched from, as far as they have a beginning in common. */
+async function parentMemory(parentKey, situation) {
+    const { context, settings, api } = situation, { messages } = openChat(context), bound = settings.chatWorlds[parentKey];
+    const fitting = async ids => {
+        for (const id of ids) {
+            const world = await storedWorld(api, id);
+            if (sharesHistory(world, messages)) return world;
+        }
+        return null;
+    };
+    return await fitting(bound ? [bound] : [])
+        || await fitting(await memoriesOfSameName(parentKey, situation));
+}
+
+/**
+ * What a branch without a copy in its file starts from: its parent's memory, or
+ * one that was built under its own name, if that fits better. Whether that one
+ * belongs to it cannot be told, so it is only copied.
+ */
+export async function branchSource(parentKey, situation) {
+    const { chatKey, context, api } = situation, { messages } = openChat(context);
+    let best = await parentMemory(parentKey, situation), most = sharedHistory(best, messages).matched;
+    for (const id of await memoriesOfSameName(chatKey, situation)) {
+        const world = await storedWorld(api, id), { matched, related } = sharedHistory(world, messages);
+        if (related && matched > most) [best, most] = [world, matched];
+    }
+    return best;
+}
+
+/** Binds a chat to a memory that was found again. A device where its character has another place keeps its binding. */
+export function restoreBinding(links, chatKey, id) {
+    for (const key of linked(links, id)) if (atUnknownPlace(key) || chatFileOf(key) !== chatFileOf(chatKey)) delete links[key];
+    links[chatKey] = id;
+}
+
+/**
+ * Whether another chat that still exists uses this memory. Not knowing counts
+ * as yes: at worst this chat gets a copy of its own.
+ */
+export async function usedElsewhere(world, { context, chatKey, settings, api, lookup }, stored = true) {
+    const here = claim(world, openChat(context)), bound = linked(settings.chatWorlds, world.id), file = chatFileOf(chatKey);
+    // A stored memory itself also names the chat that used it last. That can be a
+    // former name of this one, if a binding shows that it was renamed.
+    const renamed = bound.some(key => chatFileOf(key) === file);
+    const sources = Object.keys(stored && world.sources || {}).filter(key => !renamed || chatFileOf(key) === file);
+    for (const key of new Set([...bound, ...sources])) {
+        if (key === chatKey) continue;
+        // Under the same name this can be the same chat at a former place, where
+        // a different chat can be now. Under another name it is the chat this one
+        // was branched, copied or renamed from, whose place can have changed.
+        const sameName = chatFileOf(key) === file, exists = await lookup.exists(key);
+        let keys = exists === false ? [] : [key];
+        if (exists === false && !sameName && key.startsWith('character:')) {
+            const chats = await lookup.named(chatFileOf(key), (character, place) => chatKey.startsWith(`character:${place}:`)
+                || isNamedAfter(world, character.name));
+            if (!chats.complete) return true;
+            keys = chats.keys;
+        }
+        for (const candidate of keys) {
+            const its = settings.chatWorlds[candidate], another = its && its !== world.id;
+            if (!sameName && !another && bound.includes(key)) return true;
+            const chat = exists === null ? null : await lookup.chat(candidate), theirs = chat ? claim(world, chat) : Infinity;
+            if (sameName) {
+                if (theirs >= Math.max(here, 0)) return true;
+                continue;
+            }
+            // A chat that has a better one of its own only has the former name of
+            // this one. That was the reason to set a memory aside, too. Without a
+            // binding, it is the one of these two that the memory fits better.
+            const better = atUnknownPlace(key) || another && chat && claim(await storedWorld(api, its).catch(() => null), chat) >= Math.max(theirs, 1);
+            if (better ? theirs > here : bound.includes(key) || theirs >= Math.max(here, 1)) return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * What to bind after SillyTavern renamed a chat: `{ key, id, world, keys, from }`,
+ * with the bindings under its old name that this replaces and the identifier the
+ * memory has inside. Null if none can be attributed to it; opening the chat then
+ * looks for its memory by content.
+ */
+export async function renamedBinding({ avatarId, groupId, oldFileName, newFileName }, situation) {
+    const { context, chatKey, settings, api, lookup } = situation, links = settings.chatWorlds;
+    const [from, to] = [oldFileName, newFileName].map(name => String(name || '').replace(/\.jsonl$/iu, ''));
+    const place = (context.characters || []).findIndex(character => character.avatar === avatarId);
+    const owner = groupId ? `group:${groupId}` : avatarId && place >= 0 ? `character:${place}` : '';
+    if (!owner || !from || !to) return null;
+    const key = `${owner}:chat:${to}`, exact = `${owner}:chat:${from}`;
+    const former = Object.keys(links).filter(item => item === exact || !groupId && item.startsWith('character:') && chatFileOf(item) === from);
+    if (!former.length) return null;
+    const chat = (chatKey === key ? openChat(context) : await lookup.chat(key)) || { messages: [], name: context.characters?.[place]?.name };
+    const found = [];
+    for (const id of new Set(former.map(item => links[item]).filter(Boolean))) {
+        const keys = [], world = await storedWorld(api, id).catch(() => null), its = world ? claim(world, chat) : 0;
+        for (const item of former.filter(item => links[item] === id)) {
+            // What still exists under the old name is a chat of another character.
+            // It is only in this one's former place if the memory fits it less.
+            const other = item !== exact && await lookup.exists(item) !== false;
+            const there = other && its > 0 ? await lookup.chat(item) : null;
+            if (!other || there && claim(world, there) < its) keys.push(item);
+        }
+        // Without proof it takes the binding that names this very chat, and no
+        // other chat that can claim the memory. A group has its name for itself.
+        const accepted = its > 0 || groupId ? keys.length > 0 : its === 0 && keys.includes(exact)
+            && !(world && await otherOwner(world, [from], its, { ...situation, chatKey: key }));
+        if (accepted) found.push({ id, world, keys, its });
+    }
+    const names = item => Number(item.id === chat.memory?.id), isExact = item => Number(item.keys.includes(exact));
+    const [best, ...copies] = found.sort((a, b) => names(b) - names(a) || b.its - a.its || isExact(b) - isExact(a));
+    if (!best) return null;
+    const [source = exact, ...more] = Object.keys(best.world?.sources || {});
+    return {
+        key, id: best.id, world: best.world, from: !more.length && chatFileOf(source) === from ? source : '',
+        // Older versions can have left copies of it at places its character had before.
+        keys: [...best.keys, ...copies.filter(copy => copy.its > 0).flatMap(copy => copy.keys)],
+    };
+}
+
+/**
+ * What a deleted chat leaves behind: bindings, memories to delete, and memories
+ * to set aside. SillyTavern only tells the name of the file, and several
+ * characters can have a chat with that name, now or before a rename that went
+ * unnoticed. So a memory is only deleted if no chat with that name can claim
+ * it. If several of this character's are left, only the one at its present
+ * place was surely the deleted chat's. `owner` is the name of the
+ * character whose chat it was, if known.
+ */
+export async function leftByDeletedChat(file, kind, owner, { context, settings, api, lookup }) {
+    const links = settings.chatWorlds, characters = context.characters || [], left = { keys: [], worlds: [], aside: [] };
+    const keys = Object.keys(links).filter(key => key.startsWith(`${kind}:`) && chatFileOf(key) === file && !atUnknownPlace(key));
+    const stored = kind === 'group' ? { keys, complete: true } : await lookup.named(file);
+    if (!stored.complete) throw new Error('SillyTavern did not say which chats there are.');
+    const unclaimed = [];
+    for (const id of new Set(keys.map(key => links[key]).filter(Boolean))) {
+        const own = keys.filter(key => links[key] === id), world = await storedWorld(api, id);
+        const used = await any(stored.keys, async key => {
+            if (kind === 'group' || !world) return own.includes(key) && await lookup.exists(key) !== false;
+            const chat = await lookup.chat(key);
+            return !chat || claim(world, chat) >= 0;
+        });
+        if (used) continue;
+        if (world) unclaimed.push({ id, world, keys: own, name: characters.find(character => isNamedAfter(world, character.name))?.name || '' });
+        else left.keys.push(...own);
+    }
+    // Without a name its character is gone, and with it all of its chats.
+    const names = new Set(unclaimed.map(({ name }) => name)), whose = owner || (names.size === 1 ? [...names][0] : '');
+    const theirs = unclaimed.filter(({ name }) => kind === 'group' || !name || name === whose);
+    const certain = item => kind === 'group' || !whose || theirs.length === 1
+        || item.keys.some(key => characters[/^character:(\d+):/u.exec(key)?.[1]]?.name === whose);
+    for (const item of theirs) {
+        left.keys.push(...item.keys);
+        const others = linked(links, item.id).filter(key => !item.keys.includes(key));
+        if (await any(others, async key => atUnknownPlace(key) || await lookup.exists(key) !== false)) continue;
+        if (certain(item)) left.worlds.push(item.world);
+        else left.aside.push(item.id);
+    }
+    return left;
+}
+
+/** Whether everything in `copy` is also in `kept`, so that nothing is lost with it. */
+export function holdsNothingElse(copy, kept) {
+    const digest = item => JSON.stringify([Number(item.from), Number(item.to), item.result, item.messageFingerprints]);
+    const digests = new Set((kept?.extractions || []).map(digest));
+    const ids = list => new Set((list || []).map(item => item.id));
+    const corrections = ids(kept?.corrections), chronicle = ids(kept?.chronicle);
+    return !copy?.continuation && (copy?.extractions || []).every(item => digests.has(digest(item)))
+        && (copy?.corrections || []).every(item => corrections.has(item.id))
+        && (copy?.chronicle || []).every(item => Number(item.level) === 0 || chronicle.has(item.id));
+}
+
+/**
+ * Bindings without those that are only left over from places a character had
+ * before: every chat with that name has a memory that fits it at least as well,
+ * or there is none and it is not known whose memory it was.
+ */
+export async function presentBindings({ settings, api, lookup }) {
+    const links = settings.chatWorlds || {}, present = { ...links }, names = new Map();
+    for (const key of Object.keys(links)) {
+        if (key.startsWith('character:') && chatFileOf(key)) names.set(chatFileOf(key), [...names.get(chatFileOf(key)) || [], key]);
+    }
+    const superseded = async (world, chats) => {
+        for (const key of chats) {
+            const chat = await lookup.chat(key), own = links[key] && links[key] !== world.id ? await storedWorld(api, links[key]) : null;
+            if (!chat || !own || claim(own, chat) < Math.max(claim(world, chat), 1)) return false;
+        }
+        return true;
+    };
+    for (const [file, keys] of names) {
+        const unknown = keys.filter(atUnknownPlace);
+        if (!unknown.length && new Set(keys.map(key => links[key])).size < 2) continue;
+        const chats = await lookup.named(file);
+        if (!chats.complete) continue;
+        if (!chats.keys.length) {
+            for (const key of unknown) delete present[key];
+            continue;
+        }
+        for (const key of keys.filter(key => !chats.keys.includes(key))) {
+            const world = await storedWorld(api, links[key]);
+            if (world && await superseded(world, chats.keys)) delete present[key];
+        }
+    }
+    return present;
+}

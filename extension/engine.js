@@ -51,6 +51,9 @@ import { requestContinuationRecap } from './continuation-recap.js?raw-tail=1&ver
 import { retryConnection, waitForConnection } from './connection-retry.js?pending-recovery=1&network-retry=1';
 import { randomUuid } from './uuid.js';
 import { RECHECK_PROMPT, RECHECK_SCHEMA, recheckSourceSignature, runContinuityRecheck, applyContinuityRecheck } from './continuity-recheck.js?auto-capacity=1';
+import { correctBinding, formerIdentifier, misplacedBinding } from './chat-bindings.js';
+import { moveWorldToChatKey } from './chat-key.js';
+import { createChatLookup } from './chat-lookup.js';
 
 
 const extractionJsonSchema = Object.freeze({
@@ -2541,6 +2544,43 @@ export async function maybeAutoExtract(force = false, sourceMessages = null, { r
     });
 }
 
+// A binding can lead to the memory of a different chat with the same name. That
+// has to be noticed before anything is written, here or to the chat file. The
+// chat's own memory gets the chat's present identifier. Several parts of the
+// extension load it at once when a chat opens, and one of them has to do that.
+let confirmingBinding = null;
+async function confirmBinding(world, current) {
+    const context = getContext(), chatKey = getChatKey(), key = `${runtime.generation}|${chatKey}|${world.id}`;
+    if (confirmingBinding?.key === key) return structuredClone(await confirmingBinding.promise);
+    const entry = { key, promise: null };
+    entry.promise = (async () => {
+        const settings = getSettings(), situation = { context, chatKey, settings, api, lookup: createChatLookup(context) };
+        const found = await misplacedBinding(world, situation);
+        const from = found ? '' : await formerIdentifier(world, situation);
+        if (!current()) return null;
+        if (found) {
+            correctBinding(settings.chatWorlds, chatKey, world, found);
+            context.saveSettingsDebounced();
+            console.warn(`[Continuity] “${world.name}” is another chat’s memory or an older copy. It was left as it is, and this chat uses its own.`);
+            return null;
+        }
+        if (!from) return world;
+        const moved = moveWorldToChatKey(world, from, chatKey);
+        try { return (await api.saveWorld(moved)).world; }
+        catch (error) {
+            // An earlier attempt to open this chat, or another tab, was faster.
+            const latest = Number(error.status) === 409 ? (await api.getWorld(world.id)).world : null;
+            if (latest?.sources?.[chatKey]) return latest;
+            // What an older version left behind is replaced here either way. If it
+            // cannot be stored now, the next Digest stores it.
+            if (from === chatKey) return moved;
+            throw error;
+        }
+    })().finally(() => { if (confirmingBinding === entry) confirmingBinding = null; });
+    confirmingBinding = entry;
+    return await entry.promise;
+}
+
 export async function loadBoundWorld() {
     const worldId = getBoundWorldId();
     const chatKey = getChatKey();
@@ -2553,7 +2593,8 @@ export async function loadBoundWorld() {
         return null;
     }
     let world = (await api.getWorld(worldId)).world;
-    if (!current()) return null;
+    world = current() && await confirmBinding(world, current);
+    if (!world || !current()) return null;
     // Loading must remain fast. Canonical compaction already runs when Digest is
     // merged; repeating whole-world maintenance here blocked mobile startup.
     const messages = collectMemoryEligibleMessages(getContext().chat || []);

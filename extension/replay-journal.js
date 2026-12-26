@@ -263,20 +263,14 @@ export function rewindReplayJournal(world, accept) {
     }
 }
 
-// A branch keeps its parent's history under its own chat identifier. Hashes of
+// A memory that moves to another chat identifier keeps its history. Hashes of
 // intermediate states cannot be carried over; the final one is recomputed.
-export function rekeyReplayJournal(world, from, to, anchors = value => value) {
-    const rename = value => {
-        if (typeof value === 'string') return value === from ? to : value.startsWith(`${from}|`) ? `${to}${value.slice(from.length)}` : anchors(value);
-        if (Array.isArray(value)) return value.map(rename);
-        if (!isObject(value)) return value;
-        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key === from ? to : key, rename(item)]));
-    };
+export function rekeyReplayJournal(world, rename) {
     let journal = [];
     try {
         journal = validJournal(world.replayJournal).map(({ undo, staleBefore, stale }) => ({ undo: text(rename(parse(undo))), before: '', after: '', staleBefore, stale }));
     } catch (error) {
-        console.warn('[Continuity] The parent’s undo history is unreadable; this branch starts without it.', error);
+        console.warn('[Continuity] The undo history is unreadable; this memory continues without it.', error);
     }
     if (journal.length) journal.at(-1).after = digest(snapshotForJournal(world));
     return journal;

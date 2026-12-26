@@ -1,3 +1,5 @@
+import { hasFormerChatKeys, moveWorldToChatKey } from './chat-key.js';
+
 // Keep this module filename neutral: privacy filter lists commonly block
 // scripts named "fingerprint.js", even when they only hash local message text.
 function fastHash(value) {
@@ -131,35 +133,6 @@ function inspectSource(chatKey, source, currentByIndex) {
     };
 }
 
-function remapChatKey(world, from, to) {
-    const aligned = structuredClone(world);
-    if (!from || from === to) return aligned;
-    if (aligned.sources?.[to]) throw new Error('The imported memory already contains a different source under this chat identifier.');
-
-    aligned.sources ||= {};
-    aligned.sources[to] = aligned.sources[from];
-    delete aligned.sources[from];
-    if (aligned.storySoFar?.[from]) {
-        aligned.storySoFar[to] = aligned.storySoFar[from];
-        delete aligned.storySoFar[from];
-    }
-
-    const remapRefs = item => {
-        if (!item || typeof item !== 'object') return;
-        if (item.chatKey === from) item.chatKey = to;
-        if (Array.isArray(item.sources)) {
-            for (const source of item.sources) {
-                if (source?.chatKey === from) source.chatKey = to;
-            }
-        }
-    };
-    remapRefs(aligned.scene);
-    for (const key of ['entities', 'facts', 'beliefs', 'states', 'relationships', 'events', 'capsules', 'arcs', 'eras', 'extractions', 'threads', 'backgrounds']) {
-        for (const item of aligned[key] || []) remapRefs(item);
-    }
-    return aligned;
-}
-
 function chatIdentity(chatKey) {
     const marker = ':chat:';
     const position = String(chatKey || '').indexOf(marker);
@@ -221,7 +194,7 @@ function consolidateSourceAliases(world, candidates, currentChatKey) {
 
     return {
         keep,
-        world: remapChatKey(consolidated, keep.chatKey, currentChatKey),
+        world: moveWorldToChatKey(consolidated, keep.chatKey, currentChatKey),
         aliases: ranked.map(candidate => candidate.chatKey),
     };
 }
@@ -335,7 +308,7 @@ export function alignWorldToChat(world, currentMessages, currentChatKey) {
         ...match,
         pending: Math.max(0, current.length - match.matched),
         sourceChatKey: match.chatKey,
-        changed: match.chatKey !== currentChatKey,
-        world: remapChatKey(world, match.chatKey, currentChatKey),
+        changed: match.chatKey !== currentChatKey || hasFormerChatKeys(world, currentChatKey),
+        world: moveWorldToChatKey(world, match.chatKey, currentChatKey),
     };
 }

@@ -15,7 +15,7 @@ export function classificationOptions(settings) {
 // The review flow without a DOM: scan, classify, hand the plan to the dialog,
 // then delete exactly what was confirmed. Deletion is always the server
 // validating an explicit list; this module never adds items of its own.
-export function bindStorageCleanupControls({ api, button, status, getSettings, saveSettings, refreshWorlds, review }) {
+export function bindStorageCleanupControls({ api, button, status, getSettings, saveSettings, refreshWorlds, review, presentBindings }) {
     if (!button || !status || !review) return;
     let pending = false;
     button.addEventListener('click', async () => {
@@ -25,7 +25,11 @@ export function bindStorageCleanupControls({ api, button, status, getSettings, s
         status.textContent = 'Scanning stored memory and embedding indexes…';
         let deleted = 0;
         try {
-            const plan = planStorageCleanup(await api.getStorageUsage(), classificationOptions(getSettings()));
+            const options = classificationOptions(getSettings());
+            // A chat whose character moved in the list can have left an older copy
+            // behind. Without an answer, every binding counts as in use.
+            const chatWorlds = await presentBindings?.().catch(() => null) || options.chatWorlds;
+            const plan = planStorageCleanup(await api.getStorageUsage(), { ...options, chatWorlds });
             if (planIsEmpty(plan)) {
                 status.textContent = 'Nothing unused: every memory is attached to a chat and every embedding index belongs to one.';
                 return;
