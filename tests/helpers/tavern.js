@@ -8,15 +8,16 @@ import { createChatLookup, unknownPlace } from '../../extension/chat-lookup.js';
 import { canSafelySaveChatMetadata } from '../../extension/chat-metadata-save-guard.js';
 import * as ownership from '../../extension/chat-ownership.js';
 import { latestCompleteDigestMessageIndex, partitionDigestStabilityBuffer } from '../../extension/digest-policy.js';
+import * as memoryImport from '../../extension/memory-import.js';
 import { freshResetResiduals, mergeExtraction, promoteStoredTailSnapshot } from '../../extension/memory-model.js';
 import { alignWorldToChat, collectFingerprintMessages, collectMemoryEligibleMessages, fingerprintMessage } from '../../extension/message-digest.js';
 import { createPortableSnapshot, PORTABLE_SCHEMA_VERSION, portableSnapshotIsNewer, portableSnapshotMatches } from '../../extension/portable-state.js';
 import { normalizeRelationshipDescriptions } from '../../extension/reconciliation-policy.js';
-import { withMatchingReplayJournal } from '../../extension/replay-journal.js';
+import { sealReplayJournal, withMatchingReplayJournal } from '../../extension/replay-journal.js';
 
 const PART = 4;
 const read = name => readFileSync(new URL(`../../extension/${name}.js`, import.meta.url), 'utf8');
-const [ui, engine, index, portable] = ['ui', 'engine', 'index', 'portable'].map(read);
+const [ui, engine, index, portable, settingsSource] = ['ui', 'engine', 'index', 'portable', 'settings'].map(read);
 const failure = (message, status) => Object.assign(new Error(message), { status });
 
 function install(source, names, scope) {
@@ -26,6 +27,9 @@ function install(source, names, scope) {
         vm.runInContext(match[0].replace(/^export /u, ''), scope);
     }
 }
+
+const emptyMemory = () => ({ schemaVersion: 12, scene: null, sources: {}, ...Object.fromEntries(['entities', 'facts', 'states', 'relationships', 'events', 'capsules',
+    'arcs', 'eras', 'chronicle', 'extractions', 'threads', 'backgrounds', 'corrections'].map(key => [key, []])) });
 
 function digestResult(text) {
     return {
@@ -72,7 +76,7 @@ export function createTavern({ embedMemoryInChat = true, year = 2026 } = {}) {
         listWorlds: () => requested('listWorlds', () => ({ worlds: [...stored.values()].map(({ id, name, updatedAt, extractions }) => ({ id, name, updatedAt,
             counts: { retryableDigest: extractions?.length || 0 } })) })),
         getWorld: id => requested('getWorld', () => ({ world: world(id) })),
-        createWorld: name => requested('createWorld', () => ({ world: store({ id: `world-${++ids}`, name, extractions: [], sources: {}, facts: [] }, 0) })),
+        createWorld: name => requested('createWorld', () => ({ world: store({ ...emptyMemory(), id: `world-${++ids}`, name }, 0) })),
         saveWorld: value => requested('saveWorld', () => {
             const current = world(value.id);
             if (Number(current.revision) !== Number(value.revision)) throw failure('Revision conflict', 409);
@@ -112,27 +116,31 @@ export function createTavern({ embedMemoryInChat = true, year = 2026 } = {}) {
         else chatsOf(open.name).set(open.file, { messages, metadata });
     };
 
-    const log = [];
+    const log = [], questions = [], replies = [], toasts = [];
     const scope = vm.createContext({
         structuredClone, Number, console: { ...console, warn: (...args) => log.push(args.map(value => value?.message || value).join(' ')) },
-        ...ownership, ...bindings, chatFileOf, hasFormerChatKeys, moveWorldToChatKey, unknownPlace, createChatLookup: context => createChatLookup(context, fetchFn),
+        ...ownership, ...bindings, ...memoryImport, chatFileOf, hasFormerChatKeys, moveWorldToChatKey, unknownPlace, createChatLookup: context => createChatLookup(context, fetchFn),
         ATTACHMENT_HISTORY_KEY, assertAttachmentMetadataWritable, attachmentSelection, loadPreviousAttachment, readAttachmentHistory, saveAttachmentSwitch, verifyAttachmentRestore,
-        alignWorldToChat, collectFingerprintMessages, collectMemoryEligibleMessages, forkWorldToBranch, recoverTruncatedChatPrefix, withMatchingReplayJournal,
+        alignWorldToChat, collectFingerprintMessages, collectMemoryEligibleMessages, forkWorldToBranch, recoverTruncatedChatPrefix, sealReplayJournal, withMatchingReplayJournal,
         latestCompleteDigestMessageIndex, partitionDigestStabilityBuffer, promoteStoredTailSnapshot, freshResetResiduals, normalizeRelationshipDescriptions,
         createPortableSnapshot, PORTABLE_SCHEMA_VERSION, portableSnapshotIsNewer, portableSnapshotMatches, canSafelySaveChatMetadata, METADATA_KEY: 'continuityMemory',
         worlds: [], refreshingWorlds: null, pendingStorageRetry: null, creatingChatMemory: null, loadingBoundWorld: null, confirmingBinding: null, attachmentSwitchBusy: false,
         deletedChats: new Map(), deletedChatsTimer: null, DELETED_CHATS_WAIT_MS: 500, DELETED_CHATS_RETRIES: 4, clearTimeout: id => { timers[id - 1] = null; }, setTimeout: task => timers.push(task),
         api, runtime, getContext, getSettings: () => settings, saveSettings() {}, getChatKey: chatKey, getBoundWorldId: () => settings.chatWorlds[chatKey()] || '',
-        bindCurrentChat: id => { if (id) settings.chatWorlds[chatKey()] = id; else delete settings.chatWorlds[chatKey()]; },
-        exportChatKey: file => chatKey().replace(/:chat:.*$/su, `:chat:${file}`),
-        updateRuntime: patch => Object.assign(runtime, patch), renderRuntime() {}, toast() {}, isTransientApiError: () => false, getRequestHeaders: () => ({}),
+        exportChatKey: file => chatKey().replace(/:chat:.*$/su, `:chat:${file}`), characters, fetch: fetchFn,
+        // A question is answered with what the test expects next, otherwise with OK.
+        window: { confirm: question => { questions.push(question); return replies.length ? replies.shift() : true; } },
+        updateRuntime: patch => Object.assign(runtime, patch), renderRuntime() {}, toast: (...args) => toasts.push(args), isTransientApiError: () => false, getRequestHeaders: () => ({}),
+        blockSyncedRecovery() {}, clearRetrievalExpansionCache() {}, saveChatConditional: async () => { await requested('saveChat', () => saveChat()); }, attachmentRestoreNotice: null,
         inheritBranchEmbeddings: async () => {}, purgeEmbeddingIndex: async () => {}, stopEmbeddingIndexing() {}, invalidateStoryWork() {}, reconnectDetachedExtraction() {},
         invalidateRuntimeWork: () => { runtime.generation++; },
     });
     install(portable, ['getPortableSnapshot', 'saveChatMetadata', 'embedWorldInChat', 'clearPortableSnapshot'], scope);
     install(ui, ['syncAttachmentSelection', 'alignWithAttachmentHistory', 'verifyMemoryAlignment', 'branchParentChatKey', 'checkLoadedChatWorld', 'refreshWorlds',
         'refreshCurrentChatWorlds', 'recoverSuperiorSyncedWorld', 'reconcileBoundWorldSource', 'recoverStoredWorldForCurrentChat', 'recoverTruncatedPortableMemory',
-        'loadBoundWorldOnce', 'attachMovedMemory', 'ensureCurrentChatMemory', 'worldIsSharedElsewhere'], scope);
+        'loadBoundWorldOnce', 'attachMovedMemory', 'ensureCurrentChatMemory', 'worldIsSharedElsewhere', 'verifySnapshotAlignment', 'holdsRecords', 'importWorld',
+        'attachImportedMemory', 'withAttachmentSwitch', 'commitAttachmentSwitch', 'forgetAttachmentSelection', 'restorePreviousAttachment'], scope);
+    install(settingsSource, ['bindCurrentChat', 'markWorldDeleted'], scope);
     install(engine, ['confirmBinding', 'loadBoundWorld'], scope);
     install(index, ['onChatDeleted', 'forgetSoon', 'forgetDeletedChats', 'deleteUnusedWorld', 'onChatRenamed'], scope);
     const report = error => { runtime.lastError = error.message; };
@@ -142,7 +150,7 @@ export function createTavern({ embedMemoryInChat = true, year = 2026 } = {}) {
     };
 
     const tavern = {
-        characters, settings, runtime, stored, requests, log, scope, chatKey, fetchFn, getContext,
+        characters, settings, runtime, stored, requests, log, questions, replies, toasts, scope, chatKey, fetchFn, getContext,
         chats: chatsOf,
         /** SillyTavern loads the open chat again when its character has another place. */
         async addCharacter(name, at = characters.length) {
@@ -228,6 +236,8 @@ export function createTavern({ embedMemoryInChat = true, year = 2026 } = {}) {
             if (open?.file === file) tavern.close();
             await scope.onChatDeleted(file, 'group').catch(report);
         },
+        /** Import memory with a file of this content. */
+        importFile: content => scope.importWorld({ text: async () => typeof content === 'string' ? content : JSON.stringify(content) }),
         /** Runs the cleanup that follows deletions. */
         async settle() { for (const task of timers.splice(0)) await task?.(); },
         edit(change) { change(open.messages, open.metadata); saveChat(); },

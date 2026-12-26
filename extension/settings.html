@@ -71,7 +71,7 @@
                         <label class="menu_button continuity-file-label"><i class="fa-solid fa-book-open"></i> Start continuation arc<input id="continuity_import_continuation" type="file" accept="application/json,.json"></label>
                         <label class="menu_button continuity-file-label"><i class="fa-solid fa-broom"></i> Clean exported chat<input id="continuity_clean_chat" type="file" accept="application/json,.json,.jsonl"></label>
                     </div>
-                    <small>When Keep portable memory is on, SillyTavern JSONL chat exports automatically include their matching Continuity memory. Manual memory import accepts only the same conversation history, verified by message fingerprints; unrelated chats and changed branches are blocked.</small>
+                    <small>When Keep portable memory is on, SillyTavern JSONL chat exports automatically include their matching Continuity memory. Manual memory import accepts only the same conversation history, verified by message fingerprints; unrelated chats and changed branches are blocked. If that memory is already stored, you are asked before it is replaced, and what it replaces is kept.</small>
                     <small>Continue in new chat downloads one ordinary JSON file containing a portable copy of this memory. In the destination chat, choose Start continuation arc and select it. Old message fingerprints are detached while inherited facts, perspectives, chronology, relationships, and source-linked supporting memories remain available.</small>
                     <small>The cleaner removes embedded Continuity data locally and downloads a replacement chat file. Your original export is not modified.</small>
                 </details>

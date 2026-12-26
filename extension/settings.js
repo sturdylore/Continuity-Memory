@@ -632,8 +632,12 @@ export function getBoundWorldId() {
 export function bindCurrentChat(worldId) {
     const key = getChatKey();
     if (!key) throw new Error('Open a chat before selecting a world.');
-    if (worldId) getSettings().chatWorlds[key] = worldId;
-    else delete getSettings().chatWorlds[key];
+    const settings = getSettings();
+    if (worldId) {
+        settings.chatWorlds[key] = worldId;
+        // A deleted memory that was imported again is not a deleted one any more.
+        settings.deletedWorldIds = (settings.deletedWorldIds || []).filter(id => id !== worldId);
+    } else delete settings.chatWorlds[key];
     saveSettings();
 }
 

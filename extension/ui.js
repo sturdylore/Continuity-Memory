@@ -45,9 +45,10 @@ import { fetchDirectModelIds, fetchEmbeddingModelIds } from './model-discovery.j
 import { bindModelSelector, populateModelSelector, syncModelSelector } from './model-selector.js?model-selection=1';
 import { createCredentialMemory, directCredentialContext, embeddingCredentialContext } from './credential-memory.js?connection-memory=1&voyage=1';
 import { embedPortableMemoryInChatExport, getPortableSnapshotFromChatExport, parseChatExport, removePortableMemoryFromChatExport } from './chat-export-portability.js?attachment-history=1';
-import { withMatchingReplayJournal } from './replay-journal.js';
+import { sealReplayJournal, withMatchingReplayJournal } from './replay-journal.js';
 import { branchSource, movedMemory, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
 import { hasFormerChatKeys, moveWorldToChatKey } from './chat-key.js';
+import { describeMemory, readExportedMemory, sameMemory } from './memory-import.js';
 import { createChatLookup } from './chat-lookup.js';
 import { forkWorldToBranch, recoverTruncatedChatPrefix } from './branch-cache.js?v=0.15.0-testing.30&historical-recall=1&tail-recovery=1&profile-owner=2&auto-capacity=1';
 import { inheritBranchEmbeddings } from './branch-embeddings.js?embedding-resume=1&voyage=1';
@@ -2197,35 +2198,100 @@ function verifySnapshotAlignment(world, action) {
     throw new Error(`Cannot ${action}: memory is still updating or is stale. ${detail}`);
 }
 
+function holdsRecords(world) {
+    return Boolean(world) && freshResetResiduals(world).length > 0;
+}
+
 async function importWorld(file) {
-    const parsed = JSON.parse(await file.text());
-    const alignment = verifyMemoryAlignment(parsed);
-    if (!window.confirm(`${alignment.message}\n\nImport and attach this memory to the open chat?`)) return null;
-    const previousWorldId = getBoundWorldId();
-    const previousAttached = previousWorldId && runtime.world?.id === previousWorldId && Boolean(runtime.world?.continuation);
-    const previousSharedElsewhere = await worldIsSharedElsewhere(previousWorldId);
-    const response = await api.importWorld(alignment.world);
-    if (response?.existing) {
-        // A memory that keeps its ID is never duplicated. Attach the stored
-        // copy only if it verifies as this chat's memory.
-        verifySnapshotAlignment(response.world, 'attach the stored copy of this memory');
-    }
-    bindCurrentChat(response.world.id);
-    updateRuntime({ world: response.world });
-    const resetHistory = forgetAttachmentSelection(response.world.id);
-    const embedded = await embedWorldInChat(response.world);
-    if (resetHistory && !embedded) await saveChatConditional();
-    if (previousWorldId && previousWorldId !== response.world.id && !previousAttached && !previousSharedElsewhere) {
-        try { await purgeEmbeddingIndex(previousWorldId); }
-        catch (error) { console.warn('[Continuity] Could not remove the replaced memory’s derived embedding index.', error); }
-        await api.deleteWorld(previousWorldId);
-        markWorldDeleted(previousWorldId);
-    }
+    const chatKey = getChatKey();
+    const imported = readExportedMemory(await file.text());
+    if (getChatKey() !== chatKey) throw new Error('The open chat changed. Open the intended chat and select the file again. Nothing was changed.');
+    const outcome = await withAttachmentSwitch((context, assertCurrent) => attachImportedMemory(imported, chatKey, context, assertCurrent), { needsMemory: false });
+    if (!outcome) return null;
     await refreshWorlds();
-    if (response?.existing) {
-        toast('info', `“${response.world.name}” is already stored on this server. The stored copy was attached; nothing was duplicated or replaced.`);
-    } else toast('success', `Imported “${response.world.name}”. ${alignment.message}`);
-    return response.world;
+    toast(outcome.kind, outcome.message);
+    return outcome.world;
+}
+
+async function attachImportedMemory(imported, chatKey, context, assertCurrent) {
+    const alignment = verifyMemoryAlignment(imported), boundId = getBoundWorldId();
+    // Undefined is a memory that cannot be read now: neither missing nor to be replaced.
+    const read = async id => id ? await storedWorld(api, id).catch(() => undefined) : null;
+    const stored = await read(imported.id);
+    const ownCopy = stored === undefined || await worldIsSharedElsewhere(imported.id, chatKey);
+    let kept = boundId === imported.id ? null : await read(boundId);
+    assertCurrent();
+
+    const [source, ...more] = Object.keys(stored?.sources || {});
+    const same = stored && sameMemory(source && !more.length ? moveWorldToChatKey(stored, source, chatKey) : stored, alignment.world);
+    let choice = ownCopy || !stored ? 'add' : same ? 'attach' : 'replace';
+    if (choice === 'attach' && stored.id === boundId) return { world: stored, kind: 'info', message: 'This chat already has exactly this memory. Nothing was changed.' };
+    const keeps = holdsRecords(kept) ? '\n\nThe memory this chat has now is kept, and Restore previous attachment returns to it.'
+        : kept === undefined ? '\n\nThe memory this chat has now cannot be read at the moment. It stays stored, but this chat stops using it.' : '';
+    if (choice === 'replace' && holdsRecords(stored)) {
+        const found = `“${stored.name}” is already stored here with ${describeMemory(stored)}. The file has ${describeMemory(imported)}.`;
+        if (!window.confirm(`${found}\n\nReplace the stored memory with the file? What is stored now is kept as a separate copy.${keeps}`)) {
+            if (stored.id === boundId || !window.confirm(`${found}\n\nAttach the stored memory as it is, without the file?${keeps}`)) return null;
+            choice = 'attach';
+        }
+    } else {
+        const reason = ownCopy && choice === 'add' ? '\n\nThis chat gets its own copy, because the stored one is used by another chat or cannot be read.' : '';
+        if (!window.confirm(`${alignment.message}${reason}\n\nImport and attach this memory to the open chat?${keeps}`)) return null;
+    }
+
+    // Until the import continues, nothing refers to a memory it has added.
+    const checked = async (added, check) => {
+        try { return await check(); }
+        catch (error) {
+            await api.deleteWorld(added.id).catch(() => {});
+            throw error;
+        }
+    };
+    let world, kind = 'success', message = `Imported “${imported.name}”. ${alignment.message}`;
+    if (choice === 'attach') {
+        const current = verifySnapshotAlignment(stored, 'attach the stored copy of this memory');
+        world = current.changed || (current.sourceChatKey && current.sourceChatKey !== chatKey) ? (await api.saveWorld(current.world)).world : stored;
+        [kind, message] = ['info', `“${stored.name}” is already stored on this server. The stored copy was attached; nothing was duplicated or replaced.`];
+    } else if (choice === 'replace') {
+        if (holdsRecords(stored)) {
+            // Nothing is replaced before a complete copy of it was read back.
+            const copy = (await api.importWorld({ ...structuredClone(stored), id: '', name: `${stored.name} · Before import` })).world;
+            const backup = await checked(copy, async () => {
+                const saved = await storedWorld(api, copy.id);
+                if (!sameMemory(saved, stored)) throw new Error('What is stored now could not be copied, so it was not replaced.');
+                assertCurrent();
+                return saved;
+            });
+            if (stored.id === boundId) kept = backup;
+            message = `Replaced the stored memory with the file. What was stored before is kept as “${backup.name}”.`;
+        }
+        // The file has an undo history of its own, if it has one.
+        const replayJournal = sealReplayJournal(alignment.world.replayJournal || []);
+        world = (await api.saveWorld({ ...alignment.world, id: stored.id, revision: stored.revision, replayJournal })).world;
+    } else {
+        const added = await api.importWorld(ownCopy ? { ...alignment.world, id: '' } : alignment.world);
+        ({ world } = added);
+        if (!added.existing) await checked(world, assertCurrent);
+        else {
+            assertCurrent();
+            verifySnapshotAlignment(world, 'attach the stored copy of this memory');
+        }
+    }
+
+    if (holdsRecords(kept)) await commitAttachmentSwitch(context, assertCurrent, world, kept, 'Imported memory attached. The previous one was retained separately.');
+    else {
+        assertCurrent();
+        bindCurrentChat(world.id);
+        updateRuntime({ world });
+        const resetHistory = forgetAttachmentSelection(world.id);
+        const embedded = await embedWorldInChat(world, { force: true });
+        if (resetHistory && !embedded) await saveChatConditional();
+        if (kept && !await worldIsSharedElsewhere(kept.id, chatKey)) {
+            await api.deleteWorld(kept.id).catch(error => console.warn('[Continuity] Could not remove the empty memory that this chat had.', error));
+            markWorldDeleted(kept.id);
+        }
+    }
+    return { world, kind, message };
 }
 
 async function startContinuationArc(file) {
@@ -2346,14 +2412,14 @@ function syncAttachmentSelection() {
     updateRuntime({ world: null, lastInjection: '', lastInjectionTokens: 0, lastGenerationRetrieval: null, nextRetrievalPreview: null });
 }
 
-async function withAttachmentSwitch(run) {
+async function withAttachmentSwitch(run, { needsMemory = true } = {}) {
     if (attachmentSwitchBusy || runtime.processing || runtime.storyProcessing || runtime.queue.length || runtime.pendingExtractionReview) {
         throw new Error('Finish or stop the current Continuity work before switching attachments.');
     }
     const context = getContext();
     const chatKey = getChatKey();
     const boundId = getBoundWorldId();
-    if (!chatKey || !boundId) throw new Error('Open a chat with stored memory first.');
+    if (!chatKey || needsMemory && !boundId) throw new Error('Open a chat with stored memory first.');
     assertAttachmentMetadataWritable(context, getContext());
     invalidateRuntimeWork('Switching this chat’s attachment.');
     const epoch = runtime.generation;
