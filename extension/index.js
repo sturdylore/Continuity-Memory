@@ -914,10 +914,15 @@ async function onChatChanged() {
     if (automaticWorkChatKey === getChatKey()) scheduleMutationSync();
 }
 
+// If it is not known now whose memory a deleted or renamed chat had, that is
+// looked at again, each time after a longer wait.
+const CHANGED_CHATS_RETRIES = 4;
+function changedChatsWait(attempt) {
+    return 500 * 4 ** attempt;
+}
+
 // SillyTavern reports every chat of a deleted character on its own and waits for
 // each answer. Looked at together, they need the other characters' chats once.
-const DELETED_CHATS_WAIT_MS = 500;
-const DELETED_CHATS_RETRIES = 4;
 const deletedChats = new Map();
 let deletedChatsTimer = null;
 
@@ -932,7 +937,7 @@ async function onChatDeleted(chatId, ownerKind) {
 function forgetSoon(chat) {
     deletedChats.set(JSON.stringify([chat.ownerKind, chat.owner, chat.file]), chat);
     clearTimeout(deletedChatsTimer);
-    deletedChatsTimer = setTimeout(forgetDeletedChats, DELETED_CHATS_WAIT_MS * 4 ** chat.attempt);
+    deletedChatsTimer = setTimeout(forgetDeletedChats, changedChatsWait(chat.attempt));
 }
 
 async function forgetDeletedChats() {
@@ -954,7 +959,7 @@ async function forgetDeletedChats() {
             }
         } catch (error) {
             // The binding would pass this memory on to the next chat with that name.
-            if (chat.attempt < DELETED_CHATS_RETRIES) forgetSoon({ ...chat, attempt: chat.attempt + 1 });
+            if (chat.attempt < CHANGED_CHATS_RETRIES) forgetSoon({ ...chat, attempt: chat.attempt + 1 });
             else updateRuntime({ lastError: `The memory of the deleted chat “${chat.file}” was kept. ${error.message}` });
         }
     }
@@ -973,12 +978,22 @@ async function deleteUnusedWorld(id) {
     catch (error) { if (error.status !== 404) throw error; }
 }
 
-async function onChatRenamed(eventData) {
+function renameFailed(error) {
+    updateRuntime({ lastError: `Chat memory rename failed: ${error.message}` });
+}
+
+async function onChatRenamed(eventData, attempt = 0) {
     const settings = getSettings(), links = settings.chatWorlds, context = getContext();
     const lookup = createChatLookup(context);
     let renamed;
     if (eventData?.avatarId || eventData?.groupId) {
-        renamed = await renamedBinding(eventData, { context, chatKey: getChatKey(), settings, api, lookup });
+        try { renamed = await renamedBinding(eventData, { context, chatKey: getChatKey(), settings, api, lookup }); }
+        catch (error) {
+            if (attempt >= CHANGED_CHATS_RETRIES) throw error;
+            // Left behind, the old binding would be taken for that of the next chat with this name.
+            setTimeout(() => onChatRenamed(eventData, attempt + 1).catch(renameFailed), changedChatsWait(attempt));
+            return;
+        }
     } else {
         // Without the character, only a single chat with that name will do.
         const { binding, ambiguous } = resolveRenamedChatBinding(links, eventData);
@@ -1044,7 +1059,7 @@ async function init() {
         eventSource.on(event_types.GROUP_CHAT_DELETED, chatId => onChatDeleted(chatId, 'group').catch(error => updateRuntime({ lastError: `Chat memory cleanup failed: ${error.message}` })));
     }
     if (event_types.CHAT_RENAMED) {
-        eventSource.on(event_types.CHAT_RENAMED, eventData => onChatRenamed(eventData).catch(error => updateRuntime({ lastError: `Chat memory rename failed: ${error.message}` })));
+        eventSource.on(event_types.CHAT_RENAMED, eventData => onChatRenamed(eventData).catch(renameFailed));
     }
     eventSource.on(event_types.GENERATION_STARTED, (type, _params, dryRun) => {
         const roleplayGeneration = !dryRun && shouldGateRoleplayGeneration(getSettings(), getContext().chat || [], type);

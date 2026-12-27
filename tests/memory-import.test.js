@@ -1,253 +1,304 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
+import { storedWorld } from '../extension/chat-bindings.js';
+import { moveWorldToChatKey } from '../extension/chat-key.js';
 import { createContinuationPackage } from '../extension/continuation-handoff.js';
-import { readExportedMemory } from '../extension/memory-import.js';
-import { createTavern } from './helpers/tavern.js';
+import * as memoryImport from '../extension/memory-import.js';
+import { freshResetResiduals } from '../extension/memory-model.js';
+import { alignWorldToChat, collectFingerprintMessages } from '../extension/message-digest.js';
+import { sealReplayJournal } from '../extension/replay-journal.js';
+import { conversation, memoryOf, storageOf } from './helpers/memories.js';
 
-/** A chat with four Digests, and a backup from when it had two. */
-async function chatWithBackup(options) {
-    const t = createTavern(options);
-    await t.addCharacter('Nira');
-    await t.open('Nira', 'main');
-    const backup = structuredClone(await t.write(9));
-    const { id } = await t.write(8);
-    return { t, id, backup };
-}
-const state = t => structuredClone({ stored: [...t.stored], links: { ...t.settings.chatWorlds }, chat: t.chats('Nira').get('main') });
-const digests = t => [...t.stored.values()].map(world => world.extractions.length).sort();
+const { readExportedMemory } = memoryImport;
+const key = 'character:0:chat:main', story = conversation(17, 'The voyage');
+// The chat has a memory with four Digests. The backup is from when it had two.
+const voyage = memoryOf('voyage', 'Nira · main', key, story), backup = memoryOf('voyage', 'Nira · main', key, story, 2);
+const empty = id => ({ ...memoryOf(id, 'Nira · main', key, story, 0), revision: 3 });
 
-test('a file that Export memory did not make is refused before anything is asked or changed', async () => {
-    const { t } = await chatWithBackup();
-    const before = state(t), world = t.runtime.world;
-    const files = {
-        'an empty object': {}, 'a list': [], 'a lorebook': { entries: { 0: { key: ['harbour'], content: 'A harbour.' } } }, 'broken text': '{"schemaVersion":',
-        'a chat export': '{"user_name":"You"}\n{"name":"Nira","mes":"Hello."}', 'a stored manifest': { schemaVersion: 12, id: world.id, sources: {}, shards: {} },
-        'a portable copy': { schemaVersion: 1, world },
-    };
-    for (const [what, content] of Object.entries(files)) await assert.rejects(t.importFile(content), /not made by Export memory/u, what);
-    await assert.rejects(t.importFile(createContinuationPackage(structuredClone(world))), /Start continuation arc/u);
-    assert.deepEqual(state(t), before);
-    assert.deepEqual(t.questions, []);
-});
-
-test('exports of the first versions are still accepted', () => {
-    const lists = Object.fromEntries(['entities', 'facts', 'states', 'relationships', 'events', 'capsules', 'arcs', 'eras', 'extractions', 'threads', 'corrections'].map(key => [key, []]));
-    const world = { schemaVersion: 5, id: 'old', name: 'Old', revision: 3, scene: null, sources: {}, ...lists };
-    assert.deepEqual(readExportedMemory(JSON.stringify(world)), world);
-});
-
-for (const embedMemoryInChat of [true, false]) test(`a memory that another chat uses is imported as a copy, ${embedMemoryInChat ? 'with' : 'without'} copies in chat files`, async () => {
-    const { t, id } = await chatWithBackup({ embedMemoryInChat });
-    const file = structuredClone(t.runtime.world);
-    t.checkpoint('second');
-    t.edit((messages, metadata) => { delete metadata.main_chat; });
-    t.chats('Nira').get('second').metadata = {};
-    await t.open('Nira', 'second');
-    const imported = await t.importFile(file);
-    assert.notEqual(imported.id, id);
-    assert.match(t.questions.at(-1), /own copy/u);
-    assert.deepEqual(t.fitting(), [4, 4]);
-    // From here on they go their own ways.
-    await t.write(4, { topic: 'Only in the second chat' });
-    assert.deepEqual(t.fitting(), [5, 5]);
-    assert.equal((await t.open('Nira', 'main')).id, id);
-    assert.deepEqual(t.fitting(), [4, 4]);
-    assert.equal(JSON.stringify(t.stored.get(id)).includes('second'), false);
-});
-
-test('a backup replaces the stored memory after a question, and what it replaced can be restored', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const replaced = structuredClone(t.stored.get(id));
-    const world = await t.importFile(backup);
-    assert.equal(t.questions.length, 1);
-    assert.match(t.questions[0], /already stored here with 4 Digests.*The file has 2 Digests[^]*Replace the stored memory/u);
-    assert.equal(world.id, id);
-    assert.deepEqual(t.fitting(), [2, 2]);
-    assert.equal(t.chats('Nira').get('main').metadata.continuityMemory.world.extractions.length, 2);
-    const [kept] = [...t.stored.values()].filter(item => item.id !== id);
-    assert.equal(kept.name, 'Nira · main · Before import');
-    assert.deepEqual(kept.extractions, replaced.extractions);
-    // It stays that way when the chat is opened again.
-    await t.open('Nira', 'main');
-    assert.equal(t.runtime.world.id, id);
-    assert.deepEqual(t.fitting(), [2, 2]);
-    await t.scope.restorePreviousAttachment();
-    assert.equal(t.runtime.world.id, kept.id);
-    assert.deepEqual(t.fitting(), [4, 4]);
-    assert.deepEqual((await t.open('Nira', 'main')).extractions, replaced.extractions);
-});
-
-test('declining a question changes nothing', async () => {
-    const { t, backup } = await chatWithBackup();
-    const before = state(t);
-    t.replies.push(false);
-    assert.equal(await t.importFile(backup), null);
-    assert.deepEqual(state(t), before);
-    // The same content is neither asked about nor stored again.
-    t.questions.length = 0;
-    assert.equal((await t.importFile(t.runtime.world)).id, t.runtime.world.id);
-    assert.deepEqual(t.questions, []);
-    assert.deepEqual(state(t), before);
-});
-
-test('a stored memory that the chat lost can be attached as it is, or replaced with the file', async () => {
-    for (const replies of [[false, true], [true], [false, false]]) {
-        const { t, id, backup } = await chatWithBackup();
-        t.edit((messages, metadata) => { delete metadata.continuityMemory; });
-        delete t.settings.chatWorlds[t.chatKey()];
-        t.stored.get(id).name = 'Renamed since';
-        await t.open('Nira', 'main');
-        assert.equal(t.runtime.world, null);
-        t.replies.push(...replies);
-        const world = await t.importFile(backup);
-        assert.equal(world?.extractions.length, { 'false,true': 4, true: 2, 'false,false': undefined }[replies.join()]);
-        assert.deepEqual(digests(t), replies[0] ? [2, 4] : [4]);
-        if (world) assert.deepEqual([world.id, (await t.open('Nira', 'main')).id], [id, id]);
+function install(module, names, scope) {
+    const source = readFileSync(new URL(`../extension/${module}.js`, import.meta.url), 'utf8');
+    for (const name of names) {
+        const match = source.match(new RegExp(`(?:async )?function ${name}\\([^]*?^}`, 'm'));
+        assert.ok(match, name);
+        vm.runInContext(match[0], scope);
     }
+}
+
+/** The open chat, what is stored, and the answers to the questions that an import asks. */
+function importing({ worlds = [voyage], bound = 'voyage', shared = false, replies = [], ...given } = {}) {
+    const storage = storageOf(...worlds), questions = [], kept = [], told = [], context = { chat: story };
+    const settings = { chatWorlds: bound ? { [key]: bound } : {}, deletedWorldIds: ['voyage', 'gone'] };
+    const runtime = { world: storage.stored.get(bound) || null, generation: 0, queue: [] };
+    const scope = vm.createContext({
+        ...memoryImport, freshResetResiduals, moveWorldToChatKey, sealReplayJournal, storedWorld, structuredClone, console: { warn() {} },
+        api: storage.api, runtime, activeChat: key, attachmentSwitchBusy: false, attachmentRestoreNotice: null,
+        getContext: () => context, getSettings: () => settings,
+        getChatKey: () => scope.activeChat, getBoundWorldId: () => settings.chatWorlds[scope.activeChat] || '',
+        alignWithAttachmentHistory: world => alignWorldToChat(world, collectFingerprintMessages(story), scope.activeChat),
+        worldIsSharedElsewhere: async () => shared,
+        window: { confirm: question => { questions.push(question); return replies.length ? replies.shift() : true; } },
+        toast: (kind, message) => told.push(message),
+        updateRuntime: patch => Object.assign(runtime, patch), invalidateRuntimeWork: () => { runtime.generation++; },
+        saveSettings: () => { settings.saved = true; }, refreshWorlds: async () => {}, renderRuntime() {},
+        assertAttachmentMetadataWritable() {}, forgetAttachmentSelection: () => false,
+        embedWorldInChat: async () => true, saveChatConditional: async () => {},
+        // Saves both in the chat file, so that Restore previous attachment can return to the one before.
+        commitAttachmentSwitch: async (captured, assertCurrent, world, previous) => {
+            assertCurrent();
+            kept.push(previous.id);
+            scope.bindCurrentChat(world.id);
+        },
+        ...given,
+    });
+    install('settings', ['bindCurrentChat', 'markWorldDeleted'], scope);
+    install('ui', [
+        'importWorld', 'attachImportedMemory', 'withAttachmentSwitch', 'verifyMemoryAlignment', 'verifySnapshotAlignment', 'holdsRecords',
+    ], scope);
+    const digests = () => Object.fromEntries([...storage.stored.values()].map(world => [world.id, world.extractions.length]));
+    const importFile = content => scope.importWorld({ text: async () => typeof content === 'string' ? content : JSON.stringify(content) });
+    return { ...storage, scope, settings, runtime, questions, kept, told, digests, importFile, bound: () => settings.chatWorlds[key] };
+}
+
+test('only a file that Export memory made is read', () => {
+    const files = {
+        nothing: 'null',
+        'a text': '"voyage"',
+        'broken text': '{"schemaVersion":',
+        'an empty object': {},
+        'a list': [],
+        'a list of memories': [voyage],
+        'a lorebook': { entries: { 0: { key: ['harbour'], content: 'A harbour.' } } },
+        'a chat export': '{"user_name":"You"}\n{"name":"Nira","mes":"Hello."}',
+        'a portable copy': { schemaVersion: 1, world: voyage },
+        'a stored manifest': { schemaVersion: 12, id: 'voyage', sources: {}, shards: {} },
+        'lists only': { schemaVersion: 12, sources: [], entities: [], facts: [], events: [], capsules: [], extractions: [] },
+        'no version': { ...voyage, schemaVersion: 0 },
+    };
+    for (const [what, content] of Object.entries(files)) {
+        const text = typeof content === 'string' ? content : JSON.stringify(content);
+        assert.throws(() => readExportedMemory(text), /not made by Export memory/u, what);
+    }
+    assert.throws(() => readExportedMemory(JSON.stringify(createContinuationPackage(structuredClone(voyage)))), /Start continuation arc/u);
+    assert.deepEqual(readExportedMemory(JSON.stringify(voyage)), voyage);
+    // The first versions wrote less.
+    const { chronicle, ...old } = { ...empty('old'), schemaVersion: 5 };
+    assert.deepEqual(readExportedMemory(JSON.stringify(old)), old);
+});
+
+test('a file that is refused, a declined question and the same content change nothing', async () => {
+    const wrong = importing(), declined = importing({ replies: [false] }), same = importing();
+    await assert.rejects(wrong.importFile({}), /Nothing was changed/u);
+    assert.equal(await declined.importFile(backup), null);
+    assert.equal((await same.importFile(voyage)).id, 'voyage');
+    assert.deepEqual([wrong, declined, same].map(({ questions }) => questions.length), [0, 1, 0]);
+    for (const { log, bound } of [wrong, declined, same]) assert.deepEqual([log, bound()], [[], 'voyage']);
+    assert.match(same.told[0], /already has exactly this memory/u);
+});
+
+test('nothing is imported while Continuity is working, without a chat, or into another chat than the one it was chosen for', async () => {
+    const other = 'character:0:chat:other';
+    const states = [
+        [/Finish or stop/u, { runtime: { processing: true } }],
+        [/Finish or stop/u, { runtime: { storyProcessing: true } }],
+        [/Finish or stop/u, { runtime: { queue: [{}] } }],
+        [/Finish or stop/u, { runtime: { pendingExtractionReview: {} } }],
+        [/Finish or stop/u, { scope: { attachmentSwitchBusy: true } }],
+        [/Open a chat/u, { scope: { activeChat: '' } }],
+        [/Not writable/u, { scope: { assertAttachmentMetadataWritable: () => { throw new Error('Not writable'); } } }],
+    ];
+    for (const [message, state] of states) {
+        const chat = importing();
+        for (const part of Object.keys(state)) Object.assign(chat[part], state[part]);
+        await assert.rejects(chat.importFile(backup), message);
+        assert.deepEqual([chat.log, chat.questions], [[], []]);
+    }
+    const chat = importing();
+    await assert.rejects(
+        chat.scope.importWorld({ text: async () => { chat.scope.activeChat = other; return JSON.stringify(backup); } }),
+        /open chat changed/u
+    );
+    assert.deepEqual([chat.log, chat.settings.chatWorlds], [[], { [key]: 'voyage' }]);
+});
+
+test('only an import can do without a memory in the open chat', async () => {
+    const run = async () => 'done';
+    assert.equal(await importing().scope.withAttachmentSwitch(run), 'done');
+    assert.equal(await importing({ bound: '' }).scope.withAttachmentSwitch(run, { needsMemory: false }), 'done');
+    await assert.rejects(importing({ bound: '' }).scope.withAttachmentSwitch(run), /Open a chat with stored memory/u);
+});
+
+test('a backup replaces the stored memory after a question, and what it replaces is kept', async () => {
+    const { importFile, questions, digests, stored, kept, bound, settings, told } = importing();
+    const world = await importFile(backup);
+    assert.equal(questions.length, 1);
+    assert.match(questions[0], /already stored here with 4 Digests.*The file has 2 Digests[^]*Replace the stored memory/u);
+    assert.doesNotMatch(questions[0], /cannot be read/u);
+    assert.match(told[0], /kept as “Nira · main · Before import”/u);
+    // With its ID it keeps its embedding index.
+    assert.deepEqual([world.id, bound(), digests()], ['voyage', 'voyage', { voyage: 2, 'copy-1': 4 }]);
+    assert.deepEqual(kept, ['copy-1']);
+    const copy = stored.get('copy-1');
+    assert.equal(copy.name, 'Nira · main · Before import');
+    assert.deepEqual({ ...copy, id: voyage.id, name: voyage.name, revision: voyage.revision }, voyage);
+    assert.deepEqual(settings.deletedWorldIds, ['gone'], 'It does not count as deleted any more.');
+});
+
+test('what is stored is not replaced if no complete copy of it can be made first', async () => {
+    const chat = importing(), read = chat.scope.api.getWorld;
+    chat.scope.api.getWorld = async id => {
+        const answer = await read(id);
+        if (id === 'copy-1') answer.world.corrections = [{ id: 'damaged' }];
+        return answer;
+    };
+    await assert.rejects(chat.importFile(backup), /could not be copied, so it was not replaced/u);
+    assert.deepEqual([chat.digests(), chat.bound()], [{ voyage: 4 }, 'voyage']);
+});
+
+test('a stored memory that the chat lost can be replaced, attached as it is, or left alone', async () => {
+    for (const [replies, attached, left] of [
+        [[true], 'voyage', { voyage: 2, 'copy-1': 4 }], [[false, true], 'voyage', { voyage: 4 }],
+        [[false, false], undefined, { voyage: 4 }],
+    ]) {
+        const { importFile, digests, bound } = importing({ bound: '', replies: [...replies] });
+        await importFile(backup);
+        assert.deepEqual([bound(), digests()], [attached, left]);
+        // The one that the chat has instead is what Restore previous attachment returns to.
+        const second = importing({
+            worlds: [voyage, memoryOf('present', 'Nira · main', key, story, 3)], bound: 'present', replies: [...replies],
+        });
+        await second.importFile(backup);
+        assert.deepEqual([second.bound(), second.kept], attached ? [attached, ['present']] : ['present', []]);
+    }
+    // With the same content there is nothing to replace. It can have the identifier from before its character moved.
+    const { importFile, questions, digests, stored, bound } = importing({
+        worlds: [moveWorldToChatKey(voyage, key, 'character:9:chat:main')], bound: '',
+    });
+    await importFile(voyage);
+    assert.deepEqual([bound(), digests(), questions.length], ['voyage', { voyage: 4 }, 1]);
+    assert.doesNotMatch(questions[0], /Replace the stored memory|own copy/u);
+    assert.deepEqual(Object.keys(stored.get('voyage').sources), [key]);
+});
+
+test('a memory that is stored in the meantime is attached if it fits the chat, and never deleted', async () => {
+    const other = { ...backup, id: 'other' }, arriving = (world, more = () => {}) => {
+        const chat = importing();
+        // Its files arrive with a sync after the import has looked for them.
+        chat.requests.during = (number, answered) => {
+            if (!chat.questions.length || answered || chat.stored.has('other')) return;
+            chat.stored.set('other', world);
+            more(chat);
+        };
+        return chat;
+    };
+    const fitting = arriving(memoryOf('other', 'Nira · main', key, story, 3));
+    assert.equal((await fitting.importFile(other)).extractions.length, 3);
+    assert.equal(fitting.bound(), 'other');
+    const foreign = arriving(memoryOf('other', 'Zed · main', key, conversation(9, 'The harbour')));
+    await assert.rejects(foreign.importFile(other), /Cannot attach the stored copy/u);
+    const left = arriving(memoryOf('other', 'Nira · main', key, story, 3), chat => { chat.scope.activeChat = 'character:0:chat:other'; });
+    await assert.rejects(left.importFile(other), /changed while switching/u);
+    for (const chat of [foreign, left]) assert.deepEqual([chat.stored.has('other'), chat.settings.chatWorlds], [true, { [key]: 'voyage' }]);
 });
 
 test('a memory that was emptied gets its backup back, without a copy of nothing', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const erased = (await t.scope.api.createWorld('Nira · main')).world;
-    t.stored.delete(erased.id);
-    t.stored.set(id, { ...erased, id, revision: t.stored.get(id).revision });
-    await t.open('Nira', 'main');
-    await t.importFile(backup);
-    assert.equal(t.questions.length, 1);
-    assert.deepEqual(t.fitting(), [2, 2]);
-    assert.deepEqual([...t.stored.keys()], [id]);
+    const { importFile, questions, digests, log } = importing({ worlds: [empty('voyage')] });
+    await importFile(backup);
+    assert.deepEqual([questions.length, digests(), log], [1, { voyage: 2 }, ['save voyage']]);
+    assert.doesNotMatch(questions[0], /with 0 Digests/u);
 });
 
-test('a deleted memory that is imported again counts as deleted no more', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const remove = () => {
-        t.stored.delete(id);
-        t.scope.markWorldDeleted(id);
-        t.runtime.world = null;
+test('importing a different memory keeps the one that the chat had, unless there is nothing in it', async () => {
+    const filled = importing(), other = { ...backup, id: 'other' };
+    await filled.importFile(other);
+    assert.match(filled.questions[0], /is kept, and Restore previous attachment returns to it/u);
+    assert.deepEqual([filled.bound(), filled.digests(), filled.kept], ['other', { voyage: 4, other: 2 }, ['voyage']]);
+    const fresh = importing({ worlds: [empty('fresh')], bound: 'fresh' });
+    await fresh.importFile(other);
+    assert.deepEqual([fresh.bound(), fresh.digests(), fresh.kept, fresh.runtime.world.id], ['other', { other: 2 }, [], 'other']);
+    assert.ok(fresh.settings.deletedWorldIds.includes('fresh'), 'Its copy in other chat files does not come back.');
+    assert.ok(fresh.settings.saved);
+    assert.doesNotMatch(fresh.questions[0], /is kept|cannot be read|own copy/u);
+    const shared = importing({ worlds: [empty('fresh')], bound: 'fresh', shared: true });
+    await shared.importFile(other);
+    assert.equal(shared.stored.has('fresh'), true, 'Another chat uses it.');
+});
+
+test('a memory that another chat uses, or that cannot be read now, is imported as a copy', async () => {
+    const shared = importing({ worlds: [voyage, empty('fresh')], bound: 'fresh', shared: true });
+    await shared.importFile(backup);
+    assert.match(shared.questions[0], /own copy/u);
+    assert.deepEqual([shared.bound(), shared.digests().voyage, shared.digests()['copy-2']], ['copy-2', 4, 2]);
+    const unreadable = importing({ worlds: [voyage, empty('fresh')], bound: 'fresh' }), read = unreadable.scope.api.getWorld;
+    unreadable.scope.api.getWorld = async id => {
+        if (id === 'voyage') throw Object.assign(new Error('Files are missing'), { status: 503 });
+        return await read(id);
     };
-    remove();
-    assert.equal((await t.importFile(backup)).id, id);
-    assert.deepEqual([...t.settings.deletedWorldIds], []);
-    await t.addCharacter('Aaron', 0);
-    assert.equal(t.runtime.world?.id, id);
-    // The list of an older version still names it.
-    t.settings.deletedWorldIds = [id];
-    await t.addCharacter('Berta', 0);
-    assert.equal(t.runtime.world?.id, id);
-    assert.deepEqual(t.fitting(), [2, 2]);
-    // One that is really gone does not come back by itself.
-    remove();
-    await t.addCharacter('Clara', 0);
-    assert.equal(t.runtime.world, null);
-    assert.equal(t.stored.size, 0);
+    await unreadable.importFile(backup);
+    assert.deepEqual([unreadable.bound() === 'voyage', unreadable.digests().voyage], [false, 4]);
+    // The one that the chat has now may be unreadable, too. It is not deleted, and the question says so.
+    const present = importing();
+    present.scope.api.getWorld = unreadable.scope.api.getWorld;
+    await present.importFile({ ...backup, id: 'other' });
+    assert.match(present.questions[0], /cannot be read at the moment. It stays stored/u);
+    assert.deepEqual([present.bound(), present.digests()], ['other', { voyage: 4, other: 2 }]);
+    assert.ok(
+        present.settings.deletedWorldIds.includes('voyage') === true && present.settings.deletedWorldIds.length === 2,
+        'Nothing was added to the list.'
+    );
 });
 
-test('importing a different memory keeps the one that the chat had', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const other = { ...backup, id: 'from-another-device', name: 'From another device' };
-    assert.equal((await t.importFile(other)).id, other.id);
-    assert.match(t.questions[0], /is kept, and Restore previous attachment returns to it/u);
-    assert.deepEqual(t.fitting(), [2, 2]);
-    assert.equal(t.stored.get(id).extractions.length, 4);
-    await t.scope.restorePreviousAttachment();
-    assert.equal(t.runtime.world.id, id);
-    assert.deepEqual(t.fitting(), [4, 4]);
-    assert.deepEqual(digests(t), [2, 4]);
-});
-
-test('an empty memory that an import replaces does not stay behind', async () => {
-    const { t, backup } = await chatWithBackup();
-    t.checkpoint('fresh');
-    t.chats('Nira').get('fresh').metadata = {};
-    await t.open('Nira', 'fresh');
-    const { id } = await t.scope.ensureCurrentChatMemory(true);
-    await t.importFile({ ...backup, id: 'other' });
-    assert.equal(t.stored.has(id), false);
-    assert.equal(t.runtime.world.id, 'other');
-});
-
-test('a stored memory that cannot be read now is not replaced', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const read = t.scope.api.getWorld;
-    t.scope.api.getWorld = async wanted => { if (wanted === id) throw Object.assign(new Error('Files are missing'), { status: 503 }); return await read(wanted); };
-    const world = await t.importFile(backup);
-    assert.notEqual(world.id, id);
-    t.scope.api.getWorld = read;
-    assert.equal(t.stored.get(id).extractions.length, 4);
-    assert.deepEqual(digests(t), [2, 4]);
-});
-
-test('importing another memory while the present one cannot be read leaves that one stored, and says so', async () => {
-    const { t, id, backup } = await chatWithBackup();
-    const read = t.scope.api.getWorld;
-    t.scope.api.getWorld = async wanted => { if (wanted === id) throw Object.assign(new Error('Files are missing'), { status: 503 }); return await read(wanted); };
-    assert.equal((await t.importFile({ ...backup, id: 'other' })).id, 'other');
-    assert.match(t.questions[0], /cannot be read at the moment. It stays stored/u);
-    assert.deepEqual(digests(t), [2, 4]);
-    assert.equal(t.settings.deletedWorldIds?.includes(id) || false, false);
-});
-
-// Which memory every chat has, and what is in it.
-async function memories(t) {
-    const found = {};
-    for (const file of ['main', 'other']) { await t.open('Nira', file); found[file] = [t.runtime.world?.id, ...t.fitting()]; }
-    return found;
-}
-async function twoChats() {
-    const { t, id, backup } = await chatWithBackup();
-    await t.open('Nira', 'other');
-    await t.write(13);
-    await t.open('Nira', 'main');
-    return { t, id, backup };
-}
-const imports = { 'a backup of the same memory': backup => backup, 'another memory': backup => ({ ...backup, id: 'another' }) };
-
-for (const [what, prepare] of Object.entries(imports)) test(`opening another chat during an import attaches nothing to it: ${what}`, async () => {
-    const { t: counted, backup } = await twoChats();
-    counted.requests.made = 0;
-    await counted.importFile(prepare(backup));
-    const { made } = counted.requests;
-    let stopped = 0;
-    for (let number = 1; number <= made; number++) {
-        const { t, id } = await twoChats();
-        const expected = await memories(t);
-        await t.open('Nira', 'main');
-        let waiting = number;
-        for (const [name, call] of Object.entries(t.scope.api)) t.scope.api[name] = async (...args) => {
-            const result = await call(...args);
-            if (--waiting === 0) await t.open('Nira', 'other');
-            return result;
-        };
-        try { await t.importFile(prepare(structuredClone(backup))); }
-        catch (error) { stopped++; assert.match(error.message, /changed/u); }
-        waiting = 0;
-        const now = await memories(t);
-        assert.deepEqual(now.other, expected.other);
-        assert.ok(now.main[1] === now.main[2] && now.main[1] >= 2);
-        // Whatever was replaced is still there in full, and nothing is left of an
-        // import that was stopped before that.
-        assert.ok(digests(t).includes(4), `after request ${number}`);
-        if (now.main[0] === id && now.main[1] === 4) assert.equal(t.stored.size, 2, `after request ${number}`);
-        assert.ok([id, 'another'].includes(now.main[0]));
+test('an import ends the switch that the chat file has recorded, or the next opening would undo it', async () => {
+    // Without copies in chat files, nothing else saves the chat.
+    for (const embedded of [true, false]) {
+        let saves = 0;
+        const { importFile } = importing({
+            bound: '', worlds: [], forgetAttachmentSelection: () => true, embedWorldInChat: async () => embedded,
+            saveChatConditional: async () => { saves++; },
+        });
+        await importFile(backup);
+        assert.equal(saves, embedded ? 0 : 1);
     }
-    assert.ok(stopped > 1);
 });
 
-for (const [what, prepare] of Object.entries(imports)) for (const late of [false, true]) {
-    test(`no failing request costs a memory during an import: ${what}${late ? ', with a lost answer' : ''}`, async () => {
-        const { t: counted, backup } = await twoChats();
-        counted.requests.made = 0;
-        await counted.importFile(prepare(backup));
+// Whatever happens at whatever moment: the memory with four Digests is stored
+// afterwards, and the chat has a memory that is all there.
+const files = { 'a backup of the same memory': backup, 'another memory': { ...backup, id: 'other' } };
+const interruptions = {
+    'no connection': () => { throw Object.assign(new Error('Failed to fetch'), { status: 503 }); },
+    'another chat is opened': chat => { chat.scope.activeChat = 'character:0:chat:other'; },
+    'another memory is attached': chat => { chat.settings.chatWorlds[key] = 'third'; },
+    'the chat is loaded again': chat => { chat.runtime.generation++; },
+    'a Digest starts': chat => { chat.runtime.processing = true; },
+};
+for (const [what, file] of Object.entries(files)) for (const [event, interrupt] of Object.entries(interruptions)) {
+    test(`an import that is interrupted costs no memory: ${what}, ${event}`, async () => {
+        const counted = importing({ worlds: [voyage, { ...voyage, id: 'third' }] });
+        await counted.importFile(file);
         const { made } = counted.requests;
-        for (let failing = 1; failing <= made; failing++) {
-            const { t } = await twoChats();
-            Object.assign(t.requests, { made: 0, failing, late });
-            await t.importFile(prepare(structuredClone(backup))).catch(() => {});
-            t.requests.failing = 0;
-            const now = await memories(t);
-            assert.deepEqual(now.other.slice(1), [3, 3]);
-            assert.ok(now.main[1] === now.main[2] && now.main[1] >= 2, `after request ${failing}: ${now.main} ${t.runtime.storageError || t.runtime.lastError}`);
-            assert.ok(digests(t).includes(4), `The memory with four Digests exists after request ${failing}.`);
+        assert.ok(made >= 3);
+        for (const answered of [false, true]) for (let number = 1; number <= made; number++) {
+            const chat = importing({ worlds: [voyage, { ...voyage, id: 'third' }] });
+            const at = `request ${number}, ${answered ? 'before its answer' : 'before it is made'}`;
+            let before = null, busy = true;
+            chat.requests.during = (request, done) => {
+                busy &&= chat.scope.attachmentSwitchBusy;
+                if (request !== number || done !== answered) return;
+                before = chat.log.length;
+                interrupt(chat);
+            };
+            const finished = await chat.importFile(file).then(Boolean, () => false);
+            assert.deepEqual([busy, chat.scope.attachmentSwitchBusy], [true, false], at);
+            assert.ok(chat.digests().voyage === 4 || chat.digests()['copy-2'] === 4, at);
+            assert.equal(chat.settings.chatWorlds['character:0:chat:other'], undefined, at);
+            const { sources, extractions } = chat.stored.get(chat.bound());
+            assert.equal(sources[key].processedMessages.length, extractions.length * 4, at);
+            if (event === 'no connection' || finished) continue;
+            // From then on only the request that was being made still changes something, and what the import had added is removed.
+            const changes = chat.log.slice(before);
+            assert.ok(changes.filter(change => !change.startsWith('delete')).length <= (answered ? 0 : 1), `${at}: ${changes}`);
+            if (chat.digests().voyage === 4) assert.deepEqual(Object.keys(chat.digests()), ['voyage', 'third'], at);
         }
     });
 }

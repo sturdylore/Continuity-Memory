@@ -10,7 +10,7 @@ import { freshResetResiduals, mergeExtraction, promoteStoredTailSnapshot } from 
 import { normalizeRelationshipDescriptions } from '../extension/reconciliation-policy.js';
 import { recoverTruncatedChatPrefix } from '../extension/branch-cache.js';
 import { ATTACHMENT_HISTORY_KEY, attachmentSelection, readAttachmentHistory, verifyAttachmentRestore } from '../extension/attachment-history.js';
-import { branchSource } from '../extension/chat-bindings.js';
+import { memoryToCopy } from '../extension/chat-bindings.js';
 import { hasFormerChatKeys, moveWorldToChatKey } from '../extension/chat-key.js';
 
 const ui = readFileSync(new URL('../extension/ui.js', import.meta.url), 'utf8');
@@ -42,7 +42,8 @@ function harness() {
         getChatKey: () => scope.activeChat, getBoundWorldId: () => settings.chatWorlds[scope.activeChat] || '',
         isWorldBoundToOtherConversation, rankSuperiorSyncedWorlds, resolveMissingWorldBinding, alignWorldToChat, collectFingerprintMessages, freshResetResiduals, recoverTruncatedChatPrefix,
         // How bindings are checked against chats is covered in chat-bindings.test.js.
-        hasFormerChatKeys, moveWorldToChatKey, attachMovedMemory: async () => null, branchSource, confirmBinding: async world => world,
+        hasFormerChatKeys, moveWorldToChatKey, attachMovedMemory: async () => null, memoryToCopy, confirmBinding: async world => world,
+        needsCopy: async () => false, createChatLookup: () => null,
         bindCurrentChat: id => { settings.chatWorlds[scope.activeChat] = id; },
         updateRuntime: patch => Object.assign(scope.runtime, patch), renderRuntime() {},
         embedWorldInChat: async world => { calls.embed.push(structuredClone(world)); }, clearPortableSnapshot: async () => {},
@@ -837,4 +838,69 @@ for (const listed of [true, false]) test(`a memory that belongs to another conve
     assert.equal(h.calls.import, 1);
     assert.equal(h.calls.imported[0].id, '', 'ask for the copy instead of importing under the stored ID');
     assert.deepEqual(h.calls.save, []);
+});
+
+test('a chat whose memory is found under a former identifier gets that one, not a copy of it', async () => {
+    const h = harness(); h.settings.chatWorlds = {};
+    h.scope.getPortableSnapshot = () => ({ world: h.candidate });
+    h.scope.branchParentChatKey = () => '';
+    h.scope.attachMovedMemory = async () => { h.settings.chatWorlds.chat = 'synced'; return h.candidate; };
+    assert.equal((await h.scope.ensureCurrentChatMemory(true)).id, 'synced');
+    assert.equal(h.calls.import, 0);
+    assert.deepEqual(h.calls.save, []);
+});
+
+test('a chat gets its own copy if another one with the same name uses the memory that its file names', async () => {
+    const h = deviceAliasHarness(), before = structuredClone(h.original);
+    h.scope.needsCopy = async stored => { assert.equal(stored.id, h.original.id); return true; };
+    assert.equal((await h.scope.ensureCurrentChatMemory(false)).id, 'private-copy');
+    assert.deepEqual(h.settings.chatWorlds, { [h.oldKey]: h.original.id, [h.currentKey]: 'private-copy' });
+    assert.deepEqual(h.saved.get(h.original.id), before);
+});
+
+test('a chat without a memory starts from a copy of one that was made from its messages, even if it is no branch', async () => {
+    const h = harness(); h.settings.chatWorlds = {};
+    Object.assign(h.scope, {
+        branchParentChatKey: () => '', memoryToCopy: async () => h.candidate,
+        inheritBranchEmbeddings: async () => {}, getRequestHeaders: () => ({}),
+        verifyMemoryAlignment: (world, options) => {
+            assert.deepEqual(plain(options), { allowBranchReuse: true, sourceChatKey: 'old-device-chat' });
+            return { ok: true, code: 'branch-prefix-reused', message: 'Reused 3 from the parent branch.', world };
+        },
+    });
+    assert.equal((await h.scope.ensureCurrentChatMemory()).id, 'private-copy');
+    assert.equal(h.settings.chatWorlds.chat, 'private-copy');
+    assert.deepEqual(h.saved.get('synced'), h.candidate);
+    assert.match(h.calls.toast[0][1], /another chat with these messages/u);
+});
+
+test('after a binding led to the memory of another chat, the chat looks for its own once', async () => {
+    for (const run of ['refreshWorlds', 'ensureCurrentChatMemory']) for (const own of ['synced', '']) {
+        const h = harness(); let loads = 0;
+        h.scope.runtime.world = null;
+        // What loading does when it finds that out.
+        h.scope.loadBoundWorldOnce = async id => {
+            loads++;
+            if (id !== 'bound') return (await h.scope.api.getWorld(id)).world;
+            if (own) h.settings.chatWorlds.chat = own;
+            else delete h.settings.chatWorlds.chat;
+            return null;
+        };
+        h.scope.branchParentChatKey = () => '';
+        const world = await h.scope[run]();
+        assert.equal(world?.id, own || undefined, run);
+        assert.equal(loads, own ? 2 : 1);
+        assert.deepEqual(h.saved.get('bound'), h.original);
+    }
+});
+
+test('a memory from another install replaces its copy in the chat file, whose revision is higher', async () => {
+    const h = harness(); h.settings.chatWorlds = {}; h.saved.clear(); h.scope.worlds = [];
+    const copy = { ...h.makeWorld('from-elsewhere', 3), revision: 40 }, embedded = [];
+    h.scope.getPortableSnapshot = () => ({ world: copy });
+    h.scope.branchParentChatKey = () => '';
+    h.scope.verifyMemoryAlignment = world => ({ ok: true, world, code: 'aligned' });
+    h.scope.embedWorldInChat = async (world, options) => { embedded.push([world.revision, options?.force]); };
+    await h.scope.ensureCurrentChatMemory();
+    assert.deepEqual(embedded, [[0, true]]);
 });

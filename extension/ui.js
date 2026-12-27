@@ -46,7 +46,7 @@ import { bindModelSelector, populateModelSelector, syncModelSelector } from './m
 import { createCredentialMemory, directCredentialContext, embeddingCredentialContext } from './credential-memory.js?connection-memory=1&voyage=1';
 import { embedPortableMemoryInChatExport, getPortableSnapshotFromChatExport, parseChatExport, removePortableMemoryFromChatExport } from './chat-export-portability.js?attachment-history=1';
 import { sealReplayJournal, withMatchingReplayJournal } from './replay-journal.js';
-import { branchSource, movedMemory, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
+import { memoryToCopy, movedMemory, needsCopy, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
 import { hasFormerChatKeys, moveWorldToChatKey } from './chat-key.js';
 import { describeMemory, readExportedMemory, sameMemory } from './memory-import.js';
 import { createChatLookup } from './chat-lookup.js';
@@ -1348,13 +1348,15 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
             }
             if (existing && !boundElsewhere) {
                 const stored = verifiedStored || storedOnServer || (await api.getWorld(existing.id)).world;
+                // A chat that was copied to another character has the same name, too.
+                const shared = !verifiedStored && await needsCopy(stored, { context, chatKey, settings: getSettings(), api, lookup: createChatLookup(context) });
                 if (!current()) return null;
-                return await attachStored(stored);
+                if (!shared) return await attachStored(stored);
             }
             // A copy is wanted only for a memory that belongs to a different
             // conversation on this device, or for a new branch. Ask for it
             // explicitly: importing under a stored ID now returns that memory.
-            const copy = alignment.code === 'branch-prefix-reused' || Boolean(boundElsewhere);
+            const copy = alignment.code === 'branch-prefix-reused' || Boolean(existing);
             const imported = await api.importWorld(copy ? { ...alignment.world, id: '' } : alignment.world);
             if (!current()) return null;
             if (imported?.existing && imported.world?.id === portable.world.id) {
@@ -1380,8 +1382,8 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
             return imported.world;
         }
         if (portable) await clearPortableSnapshot();
-        const parentWorld = parentChatKey && await branchSource(parentChatKey, { context, chatKey, settings: getSettings(), api })
-            .catch(error => { console.warn('[Continuity] Could not look for the parent branch’s memory.', error); return null; });
+        const parentWorld = await memoryToCopy(parentChatKey, { context, chatKey, settings: getSettings(), api })
+            .catch(error => { console.warn('[Continuity] Could not look for a memory to start from.', error); return null; });
         if (!current()) return null;
         if (parentWorld) {
             try {
@@ -1395,7 +1397,7 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
                 bindCurrentChat(imported.world.id);
                 updateRuntime({ world: imported.world });
                 await embedWorldInChat(imported.world);
-                toast('success', alignment.message);
+                toast('success', parentChatKey ? alignment.message : alignment.message.replace('the parent branch', 'another chat with these messages'));
                 return imported.world;
             } catch (error) {
                 console.warn('[Continuity] Could not reuse the parent branch’s verified Digest prefix.', error);
@@ -2235,7 +2237,7 @@ async function attachImportedMemory(imported, chatKey, context, assertCurrent) {
             choice = 'attach';
         }
     } else {
-        const reason = ownCopy && choice === 'add' ? '\n\nThis chat gets its own copy, because the stored one is used by another chat or cannot be read.' : '';
+        const reason = ownCopy ? '\n\nThis chat gets its own copy, because the stored one is used by another chat or cannot be read.' : '';
         if (!window.confirm(`${alignment.message}${reason}\n\nImport and attach this memory to the open chat?${keeps}`)) return null;
     }
 

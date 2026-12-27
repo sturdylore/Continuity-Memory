@@ -113,7 +113,9 @@ export function claim(world, { messages, memory, name }) {
  * chats exist and what is in them, so this asks it.
  *
  * `null` always means that the question could not be answered. Callers must
- * then treat the chat as existing and leave its memory alone.
+ * then treat the chat as existing and leave its memory alone. An answer that
+ * does not look like SillyTavern's today is no answer either: another version
+ * can send something else, and that must not make every chat look deleted.
  */
 export function createChatLookup(context, fetchFn = (...args) => fetch(...args)) {
     const lists = new Map(), chats = new Map();
@@ -127,16 +129,17 @@ export function createChatLookup(context, fetchFn = (...args) => fetch(...args))
         });
         return { status: response.status, body: response.ok ? await response.json() : null };
     };
+    const isName = value => typeof value === 'string' && value.length > 0;
     // Some file systems change the case or the accents of a name.
     const comparable = file => String(file ?? '').replace(/\.jsonl$/iu, '').normalize('NFC').toLocaleLowerCase();
 
     const filesOf = character => once(lists, character.avatar, async () => {
         const { body } = await post('/api/characters/chats', { avatar_url: character.avatar, simple: true });
-        if (Array.isArray(body)) return new Set(body.map(item => comparable(item?.file_name)));
+        if (Array.isArray(body)) return body.every(item => isName(item?.file_name)) ? new Set(body.map(item => comparable(item.file_name))) : null;
         // SillyTavern gives this answer both when reading fails and when there
         // is no chat folder: a character that never chatted, or was deleted.
         if (body?.error !== true) return null;
-        if (!Number(character.chat_size)) return new Set();
+        if (character.chat_size === 0) return new Set();
         return (await post('/api/characters/get', { avatar_url: character.avatar })).status === 404 ? new Set() : null;
     });
     const characterAt = key => {
@@ -152,9 +155,10 @@ export function createChatLookup(context, fetchFn = (...args) => fetch(...args))
             ? ['/api/chats/get', { ch_name: character.name, file_name: file, avatar_url: character.avatar }]
             : ['/api/chats/group/get', { id: file }]));
         if (!Array.isArray(body)) return null;
-        const header = body[0] && !Object.hasOwn(body[0], 'mes') ? body[0] : null;
+        const header = body[0] && !Object.hasOwn(body[0], 'mes') ? body[0] : null, written = header ? body.slice(1) : body;
+        if (written.length && !written.some(message => typeof message?.mes === 'string')) return null;
         return {
-            messages: allMessages(header ? body.slice(1) : body),
+            messages: allMessages(written),
             memory: header?.chat_metadata?.continuityMemory?.world || null,
             name: character?.name || '',
             stored: body.length > 0,
