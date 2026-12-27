@@ -24,13 +24,16 @@ const notKnown = () => new Error('SillyTavern did not say which chats there are.
 // A memory that a chat is bound to was imported again after it was deleted.
 const isDeleted = ({ chatWorlds, deletedWorldIds }, id) => Boolean(deletedWorldIds?.includes(id)) && !linked(chatWorlds, id).length;
 
-/** A stored memory, or null if there is none. Other failures are passed on. */
+/** A stored memory, or null if there is none. Everything else is a failure, also an answer without a memory in it. */
 export async function storedWorld(api, id) {
-    try { return (await api.getWorld(id)).world || null; }
+    let world;
+    try { ({ world } = await api.getWorld(id)); }
     catch (error) {
         if (Number(error.status) === 404) return null;
         throw error;
     }
+    if (!world?.id) throw new Error(`The stored memory “${id}” could not be read.`);
+    return world;
 }
 
 // Memories bound to a chat with this name at another place. Their titles name a
@@ -42,8 +45,13 @@ async function memoriesOfSameName(chatKey, { context, settings, api }, { except 
         && key.startsWith('character:') && chatFileOf(key) === chatFileOf(chatKey)).map(key => links[key]));
     ids.delete(except);
     if (!ids.size) return [];
-    return ((await api.listWorlds()).worlds || []).filter(world => ids.has(world.id) && !world.corrupt
-        && !(Number(world.counts?.retryableDigest) <= enough)
+    const { worlds } = await api.listWorlds(), found = worlds.filter(world => ids.has(world.id));
+    // The list can be behind, for example after two devices saved theirs.
+    for (const id of ids) if (!worlds.some(world => world.id === id)) {
+        const world = await storedWorld(api, id);
+        if (world) found.push({ ...world, counts: { retryableDigest: world.extractions?.length } });
+    }
+    return found.filter(world => !world.corrupt && !(Number(world.counts?.retryableDigest) <= enough)
         && (isNamedAfter(world, context.name2) || !isNamedAfterAny(world, context)) !== others).map(world => world.id);
 }
 
@@ -94,8 +102,15 @@ async function otherOwner(world, files, most, situation) {
 export async function misplacedBinding(world, situation) {
     const { context, chatKey, settings, api } = situation;
     // The user can choose another chat's memory; the chat file then says so.
-    if (!chatKey.startsWith('character:') || readAttachmentHistory(context)?.activeId === world.id) return null;
+    if (readAttachmentHistory(context)?.activeId === world.id) return null;
     const chat = openChat(context), { messages, memory } = chat, named = memory?.id === world.id, own = isNamedAfter(world, chat.name);
+    if (!chatKey.startsWith('character:')) {
+        // A group has its name for itself. But once its chat is restored, the
+        // file can name the memory from before, and the present one is new.
+        const former = !named && memory && !hasHistory(world) && !isDeleted(settings, memory.id) && sharesHistory(memory, messages)
+            ? await storedWorld(api, memory.id) : null;
+        return sharesHistory(former, messages) && await isFree(former, situation) ? { bind: former.id, owner: '' } : null;
+    }
     // A chat without messages can also be one that is still loading.
     if (!messages.length && (named || own || !isNamedAfterAny(world, context))) return null;
     if (named && sharesHistory(world, messages)) return null;
@@ -262,7 +277,7 @@ async function memoryWithoutChat(situation) {
     const { context, settings, api, lookup } = situation, { messages, name } = openChat(context), parent = parentKeyOf(situation);
     if (messages.length < PROOF) return null;
     let best = null, most = PROOF - 1;
-    for (const { id, name: title, corrupt, counts } of (await api.listWorlds()).worlds || []) {
+    for (const { id, name: title, corrupt, counts } of (await api.listWorlds()).worlds) {
         const keys = linked(settings.chatWorlds, id);
         if (corrupt || !keys.length || !isNamedAfter({ name: title }, name) || Number(counts?.retryableDigest) > messages.length) continue;
         // Reading all of them would take long. Most still have a chat with their name.
@@ -469,6 +484,12 @@ export function holdsNothingElse(copy, kept) {
     return !copy?.continuation && (copy?.extractions || []).every(item => digests.has(digest(item)))
         && (copy?.corrections || []).every(item => corrections.has(item.id))
         && (copy?.chronicle || []).every(item => Number(item.level) === 0 || chronicle.has(item.id));
+}
+
+/** Whether the copy in the chat file has nothing to do with this chat, and all of it is stored as well. */
+export async function isForeignCopy(copy, { context, api }) {
+    const { messages } = openChat(context);
+    return messages.length > 0 && hasHistory(copy) && !sharesHistory(copy, messages) && holdsNothingElse(copy, await storedWorld(api, copy.id));
 }
 
 /**

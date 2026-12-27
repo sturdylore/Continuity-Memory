@@ -4,8 +4,16 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { correctBinding, holdsNothingElse, restoreBinding, storedWorld } from '../extension/chat-bindings.js';
 import { chatFileOf, hasFormerChatKeys, moveWorldToChatKey } from '../extension/chat-key.js';
-import { unknownPlace } from '../extension/chat-lookup.js';
+import { openChat, sharesHistory, unknownPlace } from '../extension/chat-lookup.js';
+import { canSafelySaveChatMetadata } from '../extension/chat-metadata-save-guard.js';
 import { resolveDeletedChatBinding, resolveRenamedChatBinding } from '../extension/chat-ownership.js';
+import { analyzeBranchDivergence, analyzeTailRollback } from '../extension/coverage.js';
+import { digestStabilityRepairFrom } from '../extension/digest-policy.js';
+import { replayStoredDigests } from '../extension/memory-model.js';
+import { collectFingerprintMessages, collectMemoryEligibleMessages, fingerprintMessage } from '../extension/message-digest.js';
+import { createPortableSnapshot, PORTABLE_SCHEMA_VERSION, portableSnapshotIsNewer, portableSnapshotMatches } from '../extension/portable-state.js';
+import { stableStoryMessages } from '../extension/story-cadence.js';
+import { planStoryMutationRecovery } from '../extension/story-checkpoints.js';
 import { conversation, memoryOf, storageOf } from './helpers/memories.js';
 
 // What is decided about a binding is covered in chat-bindings.test.js. Here the
@@ -118,7 +126,7 @@ function handlers({ links = {}, worlds = [], open = '', ...given }) {
         updateRuntime: patch => Object.assign(runtime, patch), onChatChanged: async () => { storage.log.push('open again'); }, ...given,
     });
     install('index', [
-        'changedChatsWait', 'onChatDeleted', 'forgetSoon', 'forgetDeletedChats', 'deleteUnusedWorld', 'renameFailed', 'onChatRenamed',
+        'changedChatsWait', 'onChatDeleted', 'forgetSoon', 'forgetDeletedChats', 'dropBindings', 'deleteUnusedWorld', 'renameFailed', 'onChatRenamed',
     ], scope);
     const later = async () => {
         const waits = [];
@@ -230,6 +238,24 @@ test('a memory that is gone already needs no second attempt', async () => {
     }
 });
 
+test('a chat that gets the name of a deleted one meanwhile keeps its memory', async () => {
+    const { scope, later, stored, links } = handlers({ links: { [key]: 'voyage' }, worlds: [voyage, other], leftByDeletedChat: async () => {
+        links[key] = 'other';
+        return { keys: [key], worlds: [voyage], aside: [] };
+    } });
+    await scope.onChatDeleted('main', 'character');
+    await later();
+    assert.deepEqual([links, [...stored.keys()]], [{ [key]: 'other' }, ['other']]);
+    // One that was to be set aside can also have found its chat meanwhile.
+    const found = handlers({ links: { [key]: 'voyage' }, worlds: [voyage], leftByDeletedChat: async () => {
+        found.links['character:1:chat:found'] = 'voyage';
+        return { keys: [key], worlds: [], aside: ['voyage'] };
+    } });
+    await found.scope.onChatDeleted('main', 'character');
+    await found.later();
+    assert.deepEqual(found.links, { 'character:1:chat:found': 'voyage' });
+});
+
 const event = { avatarId: 'Nira.png', oldFileName: 'main.jsonl', newFileName: 'renamed.jsonl' }, renamed = 'character:1:chat:renamed';
 const binding = { key: renamed, id: 'voyage', keys: [former], world: voyage, from: former };
 
@@ -260,6 +286,22 @@ test('a renamed chat keeps its memory, which gets the new identifier', async () 
     const unknown = handlers({ links: { [former]: 'voyage' }, worlds: [voyage], renamedBinding: async () => null });
     await unknown.scope.onChatRenamed(event);
     assert.deepEqual([unknown.links, unknown.log], [{ [former]: 'voyage' }, []]);
+});
+
+test('two chats can be renamed right after each other, the second one to the former name of the first', async () => {
+    const second = { ...other, id: 'second' }, links = { [key]: 'voyage', 'character:1:chat:draft': 'second' };
+    let answer;
+    const first = new Promise(resolve => { answer = resolve; });
+    const { scope } = handlers({ links, worlds: [voyage, second], renamedBinding: async ({ oldFileName }) => {
+        if (oldFileName === 'draft') return { key, id: 'second', keys: ['character:1:chat:draft'], world: second, from: '' };
+        await first;
+        return { key: renamed, id: 'voyage', keys: [key], world: voyage, from: '' };
+    } });
+    const running = scope.onChatRenamed(event);
+    await scope.onChatRenamed({ ...event, oldFileName: 'draft', newFileName: 'main' });
+    answer();
+    await running;
+    assert.deepEqual([links[key], links[renamed], links['character:1:chat:draft']], ['second', 'voyage', undefined]);
 });
 
 test('while it is not known which memory a renamed chat had, that is tried again', async () => {
@@ -360,4 +402,75 @@ test('a memory only counts as shared while the other chat uses it, or if that is
         { [key]: 'voyage' }, { [key]: 'voyage', [former]: 'other' },
     ]) assert.equal(await shared({ links, usedElsewhere: async () => true }), false);
     assert.equal(await shared({ links: { [former]: 'missing' } }, 'missing'), true);
+});
+
+// A chat that has the memory `voyage`, and shows these messages now.
+function repairing(chat, given = {}) {
+    const own = moveWorldToChatKey(voyage, former, key), storage = storageOf(own), settings = { chatWorlds: { [key]: 'voyage' } };
+    const runtime = { world: structuredClone(own), processing: false, health: { schemaVersion: 12 } }, open = { key };
+    const scope = vm.createContext({
+        api: storage.api, runtime, structuredClone, console: { warn() {} }, queueMicrotask() {}, processQueue() {},
+        analyzeBranchDivergence, analyzeTailRollback, collectFingerprintMessages, collectMemoryEligibleMessages, correctBinding,
+        digestStabilityRepairFrom, fingerprintMessage, openChat, planStoryMutationRecovery, replayStoredDigests, sharesHistory,
+        stableStoryMessages, getContext: () => ({ chat, saveSettingsDebounced: () => storage.log.push('settings') }),
+        getSettings: () => settings, getChatKey: () => open.key, getBoundWorldId: () => settings.chatWorlds[open.key] || '',
+        getProcessingCoverage: () => ({}), updateRuntime: patch => Object.assign(runtime, patch),
+        embedWorldInChat: async world => { storage.log.push(`copy ${world.id}`); }, ...given,
+    });
+    install('engine', ['requireRetryStorage', 'getBranchRepairStatus', 'getTailRollbackStatus', 'repairDivergedBranch', 'repairTailRollback'], scope);
+    return { ...storage, own, settings, runtime, open, scope };
+}
+
+test('a memory is not emptied because its chat has none of the messages left', async () => {
+    // SillyTavern can show only the greeting if it could not load the chat, or an older chat was restored.
+    for (const [chat, repair] of [
+        [story.slice(0, 1), 'repairDivergedBranch'], [story.slice(0, 1), 'repairTailRollback'], [conversation(9, 'Another'), 'repairDivergedBranch'],
+    ]) {
+        const { scope, stored, own, settings, runtime, log } = repairing(chat);
+        await scope[repair]({ sourceMutation: true });
+        assert.deepEqual(stored.get('voyage'), own);
+        const [, fresh] = [...stored.keys()];
+        assert.deepEqual(settings.chatWorlds, { [key]: fresh, 'character:moved:chat:main': 'voyage' });
+        assert.deepEqual([runtime.world.id, runtime.world.extractions, runtime.processing], [fresh, [], false]);
+        assert.deepEqual(log, [`import ${fresh}`, 'settings', `copy ${fresh}`]);
+    }
+});
+
+test('after a change in the chat, its memory only loses what does not fit any more', async () => {
+    const edited = story.map((message, index) => index === 1 ? { ...message, mes: 'Not at all.' } : message);
+    for (const [chat, digests] of [[story.slice(0, 11), 2], [edited, 0]]) {
+        const { scope, stored, settings, log } = repairing(chat);
+        assert.equal((await scope.repairDivergedBranch({ sourceMutation: true })).repaired, true);
+        assert.equal(stored.get('voyage').extractions.length, digests);
+        assert.deepEqual([settings.chatWorlds, log], [{ [key]: 'voyage' }, ['save voyage', 'copy voyage']]);
+    }
+});
+
+test('a repair that ends after another chat was opened leaves that one alone', async () => {
+    for (const [chat, left] of [[story.slice(0, 11), ['save voyage']], [story.slice(0, 1), ['import copy-1', 'delete copy-1']]]) {
+        const { scope, requests, open, settings, runtime, log } = repairing(chat);
+        requests.during = () => { open.key = 'character:1:chat:other'; runtime.world = null; };
+        await scope.repairDivergedBranch({ sourceMutation: true });
+        assert.deepEqual([log, runtime.world, runtime.processing], [left, null, false]);
+        assert.deepEqual(settings.chatWorlds, { [key]: 'voyage' });
+    }
+});
+
+test('only the memory of the open chat gets into its file', async () => {
+    const saved = [], context = { chatId: 'main', characterId: 1, chat: story, chatMetadata: {}, saveMetadata: async () => { saved.push(1); } };
+    const settings = { embedMemoryInChat: true, chatWorlds: { [key]: 'voyage' } };
+    const scope = vm.createContext({
+        canSafelySaveChatMetadata, createPortableSnapshot, portableSnapshotIsNewer, portableSnapshotMatches, METADATA_KEY: 'continuityMemory',
+        getContext: () => context, getSettings: () => settings, getBoundWorldId: () => settings.chatWorlds[key] || '', console: { warn() {} },
+    });
+    install('portable', ['saveChatMetadata', 'embedWorldInChat'], scope);
+    for (const force of [true, false]) assert.equal(await scope.embedWorldInChat(other, { force }), false);
+    delete settings.chatWorlds[key];
+    assert.equal(await scope.embedWorldInChat(voyage), false);
+    assert.deepEqual([context.chatMetadata, saved], [{}, []]);
+    settings.chatWorlds[key] = 'voyage';
+    assert.equal(await scope.embedWorldInChat(voyage), true);
+    assert.deepEqual([context.chatMetadata.continuityMemory.schemaVersion, context.chatMetadata.continuityMemory.world.id], [
+        PORTABLE_SCHEMA_VERSION, 'voyage',
+    ]);
 });

@@ -945,10 +945,11 @@ async function forgetDeletedChats() {
     const deleted = [...deletedChats.values()];
     deletedChats.clear();
     for (const chat of deleted) {
+        const before = { ...links };
         try {
             const left = await leftByDeletedChat(chat.file, chat.ownerKind, chat.owner, { context, settings, api, lookup });
-            for (const key of left.keys) delete links[key];
-            for (const id of left.aside) links[unknownPlace(links, chat.file)] = id;
+            dropBindings(left.keys, before);
+            for (const id of left.aside) if (!Object.values(links).includes(id)) links[unknownPlace(links, chat.file)] = id;
             saveSettings();
             for (const { id, continuation } of left.worlds) {
                 if (runtime.world?.id === id) {
@@ -963,6 +964,12 @@ async function forgetDeletedChats() {
             else updateRuntime({ lastError: `The memory of the deleted chat “${chat.file}” was kept. ${error.message}` });
         }
     }
+}
+
+// While SillyTavern was asked, another chat can have got this name.
+function dropBindings(keys, before) {
+    const links = getSettings().chatWorlds;
+    for (const key of keys) if (links[key] === before[key]) delete links[key];
 }
 
 // Not remembered as deleted by the user: a checkpoint or a restored backup of
@@ -984,7 +991,7 @@ function renameFailed(error) {
 
 async function onChatRenamed(eventData, attempt = 0) {
     const settings = getSettings(), links = settings.chatWorlds, context = getContext();
-    const lookup = createChatLookup(context);
+    const lookup = createChatLookup(context), before = { ...links };
     let renamed;
     if (eventData?.avatarId || eventData?.groupId) {
         try { renamed = await renamedBinding(eventData, { context, chatKey: getChatKey(), settings, api, lookup }); }
@@ -1004,7 +1011,7 @@ async function onChatRenamed(eventData, attempt = 0) {
     }
     if (!renamed) return;
     const { key, id, keys, world, from } = renamed, replaced = links[key];
-    for (const former of keys) delete links[former];
+    dropBindings(keys, before);
     links[key] = id;
     saveSettings();
     if (world && from && from !== key) {

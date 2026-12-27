@@ -53,7 +53,7 @@ import { randomUuid } from './uuid.js';
 import { RECHECK_PROMPT, RECHECK_SCHEMA, recheckSourceSignature, runContinuityRecheck, applyContinuityRecheck } from './continuity-recheck.js?auto-capacity=1';
 import { correctBinding, formerIdentifier, misplacedBinding } from './chat-bindings.js';
 import { moveWorldToChatKey } from './chat-key.js';
-import { createChatLookup } from './chat-lookup.js';
+import { createChatLookup, openChat, sharesHistory } from './chat-lookup.js';
 
 
 const extractionJsonSchema = Object.freeze({
@@ -2366,6 +2366,12 @@ export async function repairDivergedBranch({ sourceMessages = null, sourceMutati
         }
     };
 
+    // With none of the messages left that it was built from, the chat can also be
+    // an old version, or one that SillyTavern failed to load and only shows the
+    // greeting of. Then this memory is set aside, and the chat goes on with a
+    // new one.
+    const kept = structuredRepair && !retained.length && !sharesHistory(world, openChat(getContext()).messages)
+        ? { id: worldId, sources: structuredClone(world.sources) } : null;
     const stabilityRewound = stabilityRepairFrom !== null;
     const repairLabel = divergence.detected
         ? `Removing stale memory from message ${repairFrom} onward${stabilityRewound ? ' and restoring the two-message stability buffer' : ''}…`
@@ -2376,13 +2382,24 @@ export async function repairDivergedBranch({ sourceMessages = null, sourceMutati
         if (structuredRepair) replay(world);
         else applyStoryRecovery(world);
         try {
-            world = (await api.saveWorld(world)).world;
+            world = (await (kept ? api.importWorld({ ...world, id: '' }) : api.saveWorld(world))).world;
         } catch (error) {
             if (error.status !== 409) throw error;
             world = (await api.getWorld(worldId)).world;
             if (structuredRepair) replay(world);
             else applyStoryRecovery(world);
             world = (await api.saveWorld(world)).world;
+        }
+        if (getChatKey() !== chatKey || getBoundWorldId() !== worldId) {
+            // The user opened another chat meanwhile.
+            if (kept) await api.deleteWorld(world.id).catch(() => {});
+            updateRuntime({ status: 'idle', progress: null, retryStatus: '' });
+            return { repaired: false, repairFrom: null, retained: 0, storyRepaired: false };
+        }
+        if (kept) {
+            correctBinding(getSettings().chatWorlds, chatKey, kept, { bind: world.id });
+            getContext().saveSettingsDebounced();
+            console.warn('[Continuity] This chat has none of the messages left that its memory was built from. The memory was kept, and the chat got a new one.');
         }
         const completedLabel = divergence.detected
             ? `Stale branch memory removed from message ${repairFrom} onward. Rebuilding from active messages…`
@@ -2436,6 +2453,9 @@ export async function repairTailRollback({ allowChanged = false } = {}) {
     const retained = (sourceWorld.extractions || [])
         .filter(item => item.chatKey === chatKey && Number(item.to) <= rollback.latestIndex)
         .map(item => ({ result: item.result, from: Number(item.from), to: Number(item.to), messageFingerprints: item.messageFingerprints || [] }));
+    if (!retained.length && !sharesHistory(sourceWorld, openChat(getContext()).messages)) {
+        return { ...await repairDivergedBranch({ sourceMutation: true }), removedMessages: rollback.removedMessages, replayed: 0, reextracted: 0 };
+    }
     const partial = [];
     const epoch = runtime.generation;
     updateRuntime({ processing: true, status: 'repairing', lastError: '', retryStatus: `Repairing rollback of ${rollback.removedMessages} tail message(s)…` });

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    correctBinding, formerIdentifier, holdsNothingElse, leftByDeletedChat, memoryToCopy, misplacedBinding,
-    movedMemory, needsCopy, presentBindings, renamedBinding, restoreBinding, usedElsewhere,
+    correctBinding, formerIdentifier, holdsNothingElse, isForeignCopy, leftByDeletedChat, memoryToCopy, misplacedBinding, movedMemory,
+    needsCopy, presentBindings, renamedBinding, restoreBinding, usedElsewhere,
 } from '../extension/chat-bindings.js';
 import { conversation, decided, memoryOf, situation } from './helpers/memories.js';
 
@@ -130,11 +130,53 @@ test('a memory that fits is the chat’s own, whatever its title says', async ()
     });
 });
 
+test('a memory is also found if the list of the storage lacks it', async () => {
+    const lost = { ...moved, key: at(1), copies: false };
+    for (const unlisted of [[], ['zed'], ['nira', 'zed']]) {
+        await found({ ...lost, key: at(2), links: { [at(1)]: 'nira', [at(9)]: 'nira' }, unlisted }, 'nira');
+        await foreign(nira, { ...lost, unlisted }, { bind: 'zed', owner: at(2) });
+    }
+    // Unless there is none any more.
+    await found({ ...lost, key: at(2), links: { [at(1)]: 'gone' }, memories: [] }, undefined);
+});
+
+test('the copy of a memory that this chat has nothing to do with is only in the way if all of it is stored', async () => {
+    const options = { characters: ['Zed', 'Nira'], memories: [voyage], key: at(1), chats: { [at(1)]: { chat: mountain, copy: voyage } } };
+    const inTheWay = async (more = {}, copy = voyage) => {
+        try { return await isForeignCopy(copy, situation({ ...options, ...more })); }
+        catch { return 'unknown'; }
+    };
+    assert.equal(await inTheWay(), true);
+    // It can be the only one, or the more recent one.
+    assert.equal(await inTheWay({ memories: [] }), false);
+    assert.equal(await inTheWay({ memories: [memoryOf('voyage', 'Nira · main', at(0), story, 2)] }), false);
+    assert.equal(await inTheWay({ memories: [{ ...voyage, unreadable: true }] }), 'unknown');
+    // This can be its chat, or still be loading. An empty memory is not in the way.
+    assert.equal(await inTheWay({ chats: { [at(1)]: { chat: story.slice(0, 3) } } }), false);
+    assert.equal(await inTheWay({ chats: { [at(1)]: { chat: [] } } }), false);
+    assert.equal(await inTheWay({ memories: [empty('voyage', 'Nira · main')] }, empty('voyage', 'Nira · main')), false);
+});
+
 test('a group has its name for itself', async () => {
     const key = 'group:7:chat:main';
     assert.equal(await own(nira, {
         ...moved, links: { ...moved.links, [key]: 'nira' }, chats: { ...moved.chats, [key]: { chat: story } }, key,
     }), 0);
+    // But once it is restored, its file can name the memory that was set aside when it could not be loaded.
+    const before = memoryOf('before', 'Nira · main', key, story), fresh = empty('fresh', 'Nira · main');
+    const restored = {
+        characters: ['Nira'], links: { [key]: 'fresh', 'character:moved:chat:main': 'before' }, memories: [before, fresh],
+        chats: { [key]: { chat: story, copy: before } }, key,
+    };
+    await foreign(fresh, restored, { bind: 'before', owner: '' });
+    // Not if the present one has something, the file names nothing that fits, or another chat uses that.
+    await own(memoryOf('fresh', 'Nira · main', key, story, 1), restored);
+    await own(fresh, { ...restored, chats: { [key]: { chat: mountain, copy: before } } });
+    await own(fresh, { ...restored, memories: [fresh] });
+    await own(fresh, {
+        ...restored, links: { [key]: 'fresh', 'group:7:chat:parent': 'before' },
+        chats: { ...restored.chats, 'group:7:chat:parent': { chat: story } },
+    });
 });
 
 test('of two chats with the same beginning, each keeps its own memory', async () => {

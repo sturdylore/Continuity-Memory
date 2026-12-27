@@ -46,7 +46,7 @@ import { bindModelSelector, populateModelSelector, syncModelSelector } from './m
 import { createCredentialMemory, directCredentialContext, embeddingCredentialContext } from './credential-memory.js?connection-memory=1&voyage=1';
 import { embedPortableMemoryInChatExport, getPortableSnapshotFromChatExport, parseChatExport, removePortableMemoryFromChatExport } from './chat-export-portability.js?attachment-history=1';
 import { sealReplayJournal, withMatchingReplayJournal } from './replay-journal.js';
-import { memoryToCopy, movedMemory, needsCopy, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
+import { isForeignCopy, memoryToCopy, movedMemory, needsCopy, presentBindings, restoreBinding, storedWorld, usedElsewhere } from './chat-bindings.js';
 import { hasFormerChatKeys, moveWorldToChatKey } from './chat-key.js';
 import { describeMemory, readExportedMemory, sameMemory } from './memory-import.js';
 import { createChatLookup } from './chat-lookup.js';
@@ -902,6 +902,12 @@ async function refreshCurrentChatWorlds(chatKey, epoch = runtime.generation, cor
     if (!current()) return null;
     worlds = response.worlds || [];
     let selected = getBoundWorldId();
+    if (selected && !worlds.some(world => world.id === selected)) {
+        // The list can be behind, for example after two devices saved theirs.
+        const unlisted = await storedWorld(api, selected);
+        if (!current()) return null;
+        if (unlisted) worlds.unshift({ id: unlisted.id, name: unlisted.name, updatedAt: unlisted.updatedAt });
+    }
     if (selected && !worlds.some(world => world.id === selected && !world.corrupt)) {
         const portable = getPortableSnapshot();
         const switched = attachmentSelection(readAttachmentHistory(getContext()), selected) === selected;
@@ -1257,7 +1263,11 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
         const moved = await attachMovedMemory(current);
         if (moved || !current()) return moved;
         const portable = getPortableSnapshot();
-        if (portable && !(getSettings().deletedWorldIds || []).includes(portable.world.id)) {
+        // Without its own messages in it, the copy of another chat's memory in
+        // this file is only in the way. That chat still has all of it.
+        const foreign = portable && await isForeignCopy(portable.world, { context, api }).catch(() => false);
+        if (!current()) return null;
+        if (portable && !foreign && !(getSettings().deletedWorldIds || []).includes(portable.world.id)) {
             let alignment;
             let verifiedStored = null;
             let existing = worlds.find(item => item.id === portable.world.id) || null;
@@ -1313,10 +1323,7 @@ export async function ensureCurrentChatMemory(createIfMissing = false, recoverSt
             // Storage that cannot answer is not a missing memory.
             let storedOnServer = null;
             if (!existing && alignment.code !== 'branch-prefix-reused') {
-                try { storedOnServer = (await api.getWorld(portable.world.id)).world || null; }
-                catch (error) {
-                    if (Number(error.status) !== 404) throw error;
-                }
+                storedOnServer = await storedWorld(api, portable.world.id);
                 if (!current()) return null;
                 if (storedOnServer) existing = { id: storedOnServer.id, name: storedOnServer.name, updatedAt: storedOnServer.updatedAt };
             }

@@ -171,8 +171,10 @@ test('an actual SillyTavern server answers the way the lookup expects', { skip: 
     const port = await new Promise(resolve => { const free = createServer().listen(
         0, '127.0.0.1', () => { const { port } = free.address(); free.close(() => resolve(port)); }
     ); });
+    const dataRoot = path.join(folder, 'data');
+    await fs.mkdir(dataRoot);
     const options = {
-        dataRoot: path.join(folder, 'data'), configPath: path.join(folder, 'config.yaml'), port, listen: false, whitelist: false,
+        dataRoot, configPath: path.join(folder, 'config.yaml'), port, listen: false, whitelist: false,
         disableCsrf: true, browserLaunchEnabled: false,
     };
     const server = spawn(process.execPath, [

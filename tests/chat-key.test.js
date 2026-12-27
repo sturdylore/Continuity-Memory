@@ -20,6 +20,7 @@ function storage() {
         const name = decodeURIComponent(url.slice(12).split('?')[0]);
         if (url.startsWith('/user/files/')) return files.has(name) ? reply(files.get(name)) : reply('missing', 404);
         const body = JSON.parse(options.body);
+        if (url.endsWith('/verify')) return reply(Object.fromEntries(body.urls.map(url => [url, files.has(url.slice(12))])));
         if (url.endsWith('/upload')) files.set(body.name, Buffer.from(body.data, 'base64').toString());
         else files.delete(body.path.replace('user/files/', ''));
         return reply({});

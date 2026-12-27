@@ -1,5 +1,5 @@
 import { getContext } from '/scripts/st-context.js';
-import { getSettings } from './settings.js?v=0.15.0-testing.30&belief-wording=4&pending-recovery=1&historical-recall=1&events-rule=1&voyage=1';
+import { getBoundWorldId, getSettings } from './settings.js?v=0.15.0-testing.30&belief-wording=4&pending-recovery=1&historical-recall=1&events-rule=1&voyage=1';
 import { createPortableSnapshot, PORTABLE_SCHEMA_VERSION, portableSnapshotIsNewer, portableSnapshotMatches } from './portable-state.js?v=0.15.0-testing.30';
 import { canSafelySaveChatMetadata } from './chat-metadata-save-guard.js';
 
@@ -29,6 +29,9 @@ export async function embedWorldInChat(world, { force = false } = {}) {
     if (!getSettings().embedMemoryInChat) return false;
     const context = getContext();
     if (!context.chatId || !context.chatMetadata || !world?.id || !canSafelySaveChatMetadata(context, getContext())) return false;
+    // Work on a memory can end after another chat was opened. With the copy of
+    // this one in its file, that chat could not get a memory of its own.
+    if (getBoundWorldId() !== world.id) return false;
     const current = context.chatMetadata[METADATA_KEY];
     if (!force && portableSnapshotMatches(current, world)) return false;
     if (!force && portableSnapshotIsNewer(current, world)) return false;

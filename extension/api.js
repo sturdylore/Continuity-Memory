@@ -9,6 +9,8 @@ const BASE = '/api/plugins/continuity-memory';
 // user. On a phone that can take longer than a status request, so these reads
 // wait longer before the browser abandons work the server is already doing.
 const LIBRARY_READ_TIMEOUT_MS = 45000;
+// Here 404 means that this memory or job does not exist.
+const ONE_ITEM_ROUTE = /^\/(?:worlds|extraction-jobs)\//;
 const fileApi = createFileStorageApi({ requestHeaders: getRequestHeaders });
 let backendPromise;
 
@@ -18,18 +20,18 @@ async function request(path, options = {}) {
         ...init,
         headers: options.body ? getRequestHeaders() : undefined,
     }, timeoutMs);
-    let payload;
-    try {
-        payload = text ? JSON.parse(text) : {};
-    } catch {
-        payload = { error: text || response.statusText };
+    let payload = null;
+    try { payload = JSON.parse(text); }
+    catch { /* This is not the plugin's answer. */ }
+    if (response.ok && payload?.ok) return payload;
+    // Something else can answer in its place: a proxy while SillyTavern
+    // restarts, or a sign-in page. Only the plugin itself can say that a
+    // memory does not exist, or that it was saved.
+    const answer = `${response.status} ${response.statusText}`.trim();
+    if (typeof payload?.ok !== 'boolean' && (response.ok || response.status === 404 && ONE_ITEM_ROUTE.test(path))) {
+        throw Object.assign(new Error(`Continuity’s server plugin did not answer (${answer}).`), { status: 502 });
     }
-    if (!response.ok) {
-        const error = new Error(payload.error || `${response.status} ${response.statusText}`);
-        error.status = response.status;
-        throw error;
-    }
-    return payload;
+    throw Object.assign(new Error(payload?.error || text || answer), { status: response.status });
 }
 
 const pluginApi = {

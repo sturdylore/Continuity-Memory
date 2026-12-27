@@ -80,13 +80,19 @@ export function storageOf(...worlds) {
  * What the functions in chat-bindings.js decide from. `chats` has every chat
  * that exists under its present identifier: its messages, the copy of a memory
  * in its file, and the chat it was branched from. `null` stands for one that
- * cannot be told anything about. The request with the number `failing` gets no
- * answer.
+ * cannot be told anything about, and `unlisted` for memories that the list of
+ * the storage lacks. The request with the number `failing` gets no answer, or
+ * an `empty` one.
  */
-export function situation({ key: chatKey, characters, chats, links = {}, memories = [], deleted = [], copies = true, failing = 0 }) {
+export function situation({
+    key: chatKey, characters, chats, links = {}, memories = [], unlisted = [], deleted = [], copies = true, failing = 0, empty = false,
+}) {
     const requests = { made: 0 };
     const asked = async (answer, without) => ++requests.made === failing ? without() : answer();
-    const unavailable = () => { throw failure('Not available', 503); };
+    const unavailable = () => {
+        if (empty) return {};
+        throw failure('Not available', 503);
+    };
     const nameAt = key => characters[/^character:(\d+):/u.exec(key)?.[1]] || '';
     const copyOf = key => copies && chats[key]?.copy || null;
     const { chat = [], parent, metadata } = chats[chatKey] || {};
@@ -99,13 +105,13 @@ export function situation({ key: chatKey, characters, chats, links = {}, memorie
     return {
         context, chatKey, requests, settings: { embedMemoryInChat: copies, chatWorlds: { ...links }, deletedWorldIds: deleted },
         api: {
-            listWorlds: () => asked(() => ({ worlds: memories.map(({ id, name, corrupt, extractions }) => ({
-                id, name, corrupt, counts: { retryableDigest: extractions.length },
-            })) }), unavailable),
+            listWorlds: () => asked(() => ({ worlds: memories.filter(({ id }) => !unlisted.includes(id)).map(
+                ({ id, name, corrupt, extractions }) => ({ id, name, corrupt, counts: { retryableDigest: extractions.length } }),
+            ) }), unavailable),
             getWorld: id => asked(() => {
                 const world = memories.find(memory => memory.id === id);
                 if (!world) throw failure('World not found', 404);
-                if (world.corrupt || world.unreadable) unavailable();
+                if (world.corrupt || world.unreadable) return unavailable();
                 return { world: structuredClone(world) };
             }, unavailable),
         },
@@ -126,14 +132,16 @@ export function situation({ key: chatKey, characters, chats, links = {}, memorie
 }
 
 /**
- * Makes a decision, and again with each request that it makes unanswered in
- * turn. `careful` then says whether the outcome is one that harms no memory.
+ * Makes a decision, and again with each request that it makes unanswered, or
+ * answered with nothing, in turn. `careful` then says whether the outcome is
+ * one that harms no memory.
  */
 export async function decided(decide, options, careful) {
     const complete = situation(options), decision = await decide(complete);
-    for (let failing = 1; failing <= complete.requests.made; failing++) {
+    for (let number = 2; number <= 2 * complete.requests.made + 1; number++) {
+        const failing = number >> 1, empty = Boolean(number % 2);
         let other;
-        try { other = await decide(situation({ ...options, failing })); }
+        try { other = await decide(situation({ ...options, failing, empty })); }
         catch { continue; }
         const shown = JSON.stringify(other)?.slice(0, 200);
         if (!careful(other, decision)) throw new Error(`Without an answer to request ${failing} the decision becomes ${shown}.`);

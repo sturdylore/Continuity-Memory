@@ -10,7 +10,7 @@ import { freshResetResiduals, mergeExtraction, promoteStoredTailSnapshot } from 
 import { normalizeRelationshipDescriptions } from '../extension/reconciliation-policy.js';
 import { recoverTruncatedChatPrefix } from '../extension/branch-cache.js';
 import { ATTACHMENT_HISTORY_KEY, attachmentSelection, readAttachmentHistory, verifyAttachmentRestore } from '../extension/attachment-history.js';
-import { memoryToCopy } from '../extension/chat-bindings.js';
+import { isForeignCopy, memoryToCopy, storedWorld } from '../extension/chat-bindings.js';
 import { hasFormerChatKeys, moveWorldToChatKey } from '../extension/chat-key.js';
 
 const ui = readFileSync(new URL('../extension/ui.js', import.meta.url), 'utf8');
@@ -43,7 +43,7 @@ function harness() {
         isWorldBoundToOtherConversation, rankSuperiorSyncedWorlds, resolveMissingWorldBinding, alignWorldToChat, collectFingerprintMessages, freshResetResiduals, recoverTruncatedChatPrefix,
         // How bindings are checked against chats is covered in chat-bindings.test.js.
         hasFormerChatKeys, moveWorldToChatKey, attachMovedMemory: async () => null, memoryToCopy, confirmBinding: async world => world,
-        needsCopy: async () => false, createChatLookup: () => null,
+        needsCopy: async () => false, createChatLookup: () => null, isForeignCopy, storedWorld,
         bindCurrentChat: id => { settings.chatWorlds[scope.activeChat] = id; },
         updateRuntime: patch => Object.assign(scope.runtime, patch), renderRuntime() {},
         embedWorldInChat: async world => { calls.embed.push(structuredClone(world)); }, clearPortableSnapshot: async () => {},
@@ -53,7 +53,11 @@ function harness() {
             health: async () => ({ ok: true, detachedJobs: true }),
             listWorlds: async () => { calls.list++; return { worlds: [...saved.values()].map(world => ({ id: world.id, name: world.name,
                 counts: { retryableDigest: world.extractions.length } })) }; },
-            getWorld: async id => { calls.read.push(id); return { world: structuredClone(saved.get(id)) }; },
+            getWorld: async id => {
+                calls.read.push(id);
+                if (!saved.has(id)) throw Object.assign(new Error('World not found'), { status: 404 });
+                return { world: structuredClone(saved.get(id)) };
+            },
             saveWorld: async world => {
                 calls.save.push(structuredClone(world));
                 const next = { ...structuredClone(world), revision: world.revision + 1 };
@@ -82,11 +86,12 @@ test('synced detach metadata overrides the old local binding without guessing be
     assert.equal(await h.scope.refreshWorlds(), null);
     assert.equal(h.settings.chatWorlds.chat, 'detached');
     assert.match(h.scope.runtime.lastError, /finish syncing/);
-    assert.deepEqual(h.calls.read, []);
+    // It is only looked for under its own ID, since the list can be behind.
+    assert.deepEqual(h.calls.read, ['detached']);
     h.saved.set('detached', h.makeWorld('detached', 0));
     assert.equal((await h.scope.refreshWorlds()).id, 'detached');
     assert.deepEqual(h.calls.save, []);
-    assert.deepEqual(h.calls.read, ['detached']);
+    assert.deepEqual(h.calls.read, ['detached', 'detached']);
 });
 
 test('disabled refresh and automatic entry points perform no recovery, writes or notifications', async () => {
@@ -903,4 +908,38 @@ test('a memory from another install replaces its copy in the chat file, whose re
     h.scope.embedWorldInChat = async (world, options) => { embedded.push([world.revision, options?.force]); };
     await h.scope.ensureCurrentChatMemory();
     assert.deepEqual(embedded, [[0, true]]);
+});
+
+test('a memory that the list of the storage lacks is still the one of its chat', async () => {
+    const h = harness();
+    h.scope.runtime.world = null;
+    h.scope.api.listWorlds = async () => ({ worlds: [] });
+    assert.equal((await h.scope.refreshWorlds()).id, 'bound');
+    assert.equal(h.settings.chatWorlds.chat, 'bound');
+    // One that is really gone is not replaced by an empty one.
+    h.scope.runtime.world = null;
+    h.saved.clear();
+    assert.equal(await h.scope.refreshWorlds(), null);
+    assert.match(h.scope.runtime.lastError, /not available yet/);
+    assert.equal(h.settings.chatWorlds.chat, 'bound');
+});
+
+test('the copy of another chat’s memory does not keep a chat from getting its own', async () => {
+    const h = harness(), foreign = h.makeWorld('foreign', 3), cleared = [];
+    foreign.sources = { other: { processedMessages: [0, 1, 2].map(index => ({ index, fingerprint: `another chat ${index}` })) } };
+    Object.assign(h.settings, { chatWorlds: { other: 'foreign' } });
+    h.saved.set('foreign', foreign);
+    h.scope.api.createWorld = async name => { h.saved.set('new', { ...h.makeWorld('new', 0), name }); return { world: h.saved.get('new') }; };
+    Object.assign(h.scope, {
+        getPortableSnapshot: () => ({ world: foreign }), clearPortableSnapshot: async () => { cleared.push(1); },
+        branchParentChatKey: () => '', verifyMemoryAlignment: () => { throw new Error('Import blocked'); },
+    });
+    assert.equal((await h.scope.ensureCurrentChatMemory(true)).id, 'new');
+    assert.deepEqual([h.settings.chatWorlds, cleared, h.calls.toast], [{ other: 'foreign', chat: 'new' }, [1], []]);
+    assert.deepEqual(h.saved.get('foreign'), foreign);
+    // If it is not stored anywhere else, it stays.
+    delete h.settings.chatWorlds.chat;
+    h.saved.delete('foreign');
+    assert.equal(await h.scope.ensureCurrentChatMemory(true), null);
+    assert.deepEqual([cleared, h.settings.chatWorlds], [[1], { other: 'foreign' }]);
 });
